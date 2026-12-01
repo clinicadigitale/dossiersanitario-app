@@ -12,6 +12,41 @@ const OCRService = (() => {
     throw lastError||new Error('Motore del Dossier non disponibile');
   }
 
+
+  // Il motore riconosce il formato dall'estensione del nome. Un referto
+  // scaricato dall'archivio arriva come Blob senza nome: gli si ridà il nome
+  // originale, oppure un nome ricavato dal tipo o dai primi byte del file.
+  const EST_DA_TIPO={'application/pdf':'.pdf','image/jpeg':'.jpg','image/jpg':'.jpg','image/pjpeg':'.jpg','image/png':'.png','image/bmp':'.bmp','image/x-ms-bmp':'.bmp','image/tiff':'.tif','image/webp':'.webp'};
+  const EST_VALIDE=/\.(?:pdf|jpe?g|png|bmp|tiff?|webp)$/i;
+  async function estensioneDaContenuto(blob){
+    try{
+      const b=new Uint8Array(await blob.slice(0,16).arrayBuffer());
+      const s=String.fromCharCode(...b);
+      if(s.startsWith('%PDF'))return '.pdf';
+      if(b[0]===0xFF&&b[1]===0xD8)return '.jpg';
+      if(b[0]===0x89&&s.slice(1,4)==='PNG')return '.png';
+      if(s.startsWith('BM'))return '.bmp';
+      if(s.startsWith('II*')||s.startsWith('MM\u0000*'))return '.tif';
+      if(s.startsWith('RIFF')&&s.slice(8,12)==='WEBP')return '.webp';
+    }catch(_){}
+    return '';
+  }
+  async function conNome(file,nomeOriginale=''){
+    if(!(file instanceof Blob))return file;
+    const proprio=String(file.name||'');
+    if(EST_VALIDE.test(proprio))return file;
+    const originale=String(nomeOriginale||'');
+    let nome=EST_VALIDE.test(originale)?originale:'';
+    if(!nome){
+      const est=EST_DA_TIPO[String(file.type||'').toLowerCase()]||await estensioneDaContenuto(file);
+      if(!est)return file;
+      const base=(originale||proprio||'documento').replace(/\.[a-z0-9]{1,5}$/i,'');
+      nome=base+est;
+    }
+    const tipo=file.type&&file.type!=='application/octet-stream'?file.type:(Object.entries(EST_DA_TIPO).find(([,e])=>nome.toLowerCase().endsWith(e))?.[0]||(/\.jpe?g$/i.test(nome)?'image/jpeg':/\.tiff?$/i.test(nome)?'image/tiff':''));
+    return new File([file],nome,{type:tipo,lastModified:file.lastModified||Date.now()});
+  }
+
   async function health(force=false) {
     if (healthCache&&!force) return healthCache;
     try {
@@ -23,7 +58,8 @@ const OCRService = (() => {
     }
   }
 
-  async function analyzeFileLegacy(file,onProgress=()=>{}) {
+  async function analyzeFileLegacy(file,onProgress=()=>{},nomeOriginale='') {
+    file=await conNome(file,nomeOriginale);
     onProgress({stage:'upload',progress:4,message:'Preparazione estrazione PDF nativa o OCR locale'});
     const controller=new AbortController();
     const timeout=setTimeout(()=>controller.abort(),45*60*1000);
@@ -45,7 +81,8 @@ const OCRService = (() => {
     } finally { clearTimeout(timeout); }
   }
 
-  async function analyzeFile(file,onProgress=()=>{}) {
+  async function analyzeFile(file,onProgress=()=>{},nomeOriginale='') {
+    file=await conNome(file,nomeOriginale);
     onProgress({stage:'upload',progress:1,processedPages:0,totalPages:0,message:'Invio del documento al motore del Dossier'});
     const controller=new AbortController();
     const timeout=setTimeout(()=>controller.abort(),45*60*1000);

@@ -81,7 +81,7 @@ const DossierDoctorExport=(()=>{
     const graphs=[];
     for(const param of params){
       for(const unit of param.units||[]){
-        const series=rows.filter(r=>r.parameterId===param.id&&r.unitKey===unit.key).sort((a,b)=>String(a.clinicalDate||'').localeCompare(String(b.clinicalDate||'')));
+        const series=(HealthCharts.seriesFor?HealthCharts.seriesFor(rows,param.id,unit.key):rows.filter(r=>r.parameterId===param.id&&r.unitKey===unit.key)).sort((a,b)=>String(a.clinicalDate||'').localeCompare(String(b.clinicalDate||'')));
         if(!series.length)continue;
         graphs.push({parameterId:param.id,parameterName:param.name,unitKey:unit.key,unit:unit.label,count:series.length,html:HealthCharts.svg(series,{unit:unit.label})});
       }

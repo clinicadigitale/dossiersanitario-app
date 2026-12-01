@@ -1338,10 +1338,21 @@ const HealthExtractors = (() => {
     return false;
   }
 
+  // Righe delle tabelle di interpretazione stampate sotto un esame
+  // ("Valori insufficienti < 20", "Valori ottimali > 30", "Carenza < 10",
+  // "Tossicita' > 150"...): descrivono le fasce di riferimento, non sono esami.
+  // Nessun nome di esame di laboratorio comincia cosi'.
+  const INTERPRETATION_BAND_RE=/^(?:valor[ei]\b|livell[oi]\s+(?:ottimal|desiderabil|consigliat|raccomandat|tossic|critic|a\s+rischio|di\s+(?:carenza|insufficienza|sufficienza|tossicita|allarme|attenzione|rischio))|range\s+(?:ottimal|desiderabil|terapeutic|di\s+normalita)|zona\s+grigia\b|fascia\s+(?:ottimal|desiderabil|di\s+rischio|a\s+rischio)|carenz[ae]\b|grave\s+carenza\b|deficienz[ae]\b|insufficienz[ae]\b|sufficienz[ae]\b|ottimal[ei]\b|subottimal[ei]\b|desiderabil[ei]\b|tossicita\b|intossicazione\b|rischio\s+(?:basso|moderato|medio|alto|elevato|molto\s+alto)\b)/;
+  function isInterpretationBandName(name=''){
+    const n=normalizeText(String(name||'')).replace(/^[^a-z0-9]+/,'').replace(/\s+/g,' ').trim();
+    return !!n&&INTERPRETATION_BAND_RE.test(n);
+  }
+
   const _test18IsContextualNonExamName=isContextualNonExamName;
   isContextualNonExamName=function(name='',source=''){
     const raw=String(name||'').replace(/\s+/g,' ').trim();
     if(!raw||isAdministrativeExamName(raw,source))return true;
+    if(isInterpretationBandName(raw))return true;
     const known=test19KnownAnalyte(raw,'');
     if(known)return false;
     const fused=test19FusedPanelInfo(raw,source);
@@ -1580,7 +1591,7 @@ const HealthExtractors = (() => {
     return {document:repairedDoc,changed:substantiveChanged||doc.labRepairVersion!==TEST19_REPAIR_VERSION,substantiveChanged,validation,stats:{initialRows:rawLab.length+rawQual.length,finalRows:labValues.length+qualitativeResults.length,falseRowsRemoved:removedFalse,duplicatesRemoved:Math.max(0,repairedSequential.length-labValues.length-hba1c.merged)+crossSectionDedupe.removed,hba1cMerged:hba1c.merged,hba1cConflicts:hba1c.conflicts,sections:[...new Set([...labValues,...qualitativeResults].map(v=>v.labSection).filter(Boolean))].length,protectedRows:validation.protectedBefore}};
   };
 
-  return {PARAMS,normalizeText,normalizedCompact,parseItalianNumber,detectDates,detectDateFromFilename,isPlausibleClinicalIso,chooseClinicalDate,detectCategory,detectDoctor,detectFacility,detectPersonnel,detectDepartment,extractIdentifiers,extractQualitativeResults,getLogicalLines,profileEvidence,extractTableRows,structuredMeasurements,extractLabValues,estimateExtractionCompleteness,extractTherapies,extractExemptions,analyzeText,textFingerprint,jaccard,probableDuplicate,buildPageFingerprints,pageSimilarity,comparePageCollections,parameterMatches,parameterById,canonicalUnitKey,canonicalUnitDisplay,canonicalizeLabValue,canonicalizeLabValues,detectRange,statusFromRange,semanticRangeStatus,semanticQualitativeStatus,isReferenceContinuationName,isAdministrativeExamName,isContextualNonExamName,cleanReferenceText,normalizedExamKey,splitUnitReference,repairNumericLabValue,dedupeLabValues,repairQualitativeResults,repairLabDocumentData,cleanNarrativeFragment,extractEcgParameters,repairNarrativeDocumentData,TEST19_REPAIR_VERSION,TEST19_PANEL_ORDER,collapseAdjacentOcrDuplicates,test19FusedPanelInfo,test19IsThresholdOnlyRow,labSectionForValue,assignLabSections,dedupeExactAcrossSections,mergeEquivalentHba1c,validateLabRepairTransition};
+  return {PARAMS,normalizeText,normalizedCompact,parseItalianNumber,detectDates,detectDateFromFilename,isPlausibleClinicalIso,chooseClinicalDate,detectCategory,detectDoctor,detectFacility,detectPersonnel,detectDepartment,extractIdentifiers,extractQualitativeResults,getLogicalLines,profileEvidence,extractTableRows,structuredMeasurements,extractLabValues,estimateExtractionCompleteness,extractTherapies,extractExemptions,analyzeText,textFingerprint,jaccard,probableDuplicate,buildPageFingerprints,pageSimilarity,comparePageCollections,parameterMatches,parameterById,canonicalUnitKey,canonicalUnitDisplay,canonicalizeLabValue,canonicalizeLabValues,detectRange,statusFromRange,semanticRangeStatus,semanticQualitativeStatus,isReferenceContinuationName,isAdministrativeExamName,isContextualNonExamName,isInterpretationBandName,cleanReferenceText,normalizedExamKey,splitUnitReference,repairNumericLabValue,dedupeLabValues,repairQualitativeResults,repairLabDocumentData,cleanNarrativeFragment,extractEcgParameters,repairNarrativeDocumentData,TEST19_REPAIR_VERSION,TEST19_PANEL_ORDER,collapseAdjacentOcrDuplicates,test19FusedPanelInfo,test19IsThresholdOnlyRow,labSectionForValue,assignLabSections,dedupeExactAcrossSections,mergeEquivalentHba1c,validateLabRepairTransition};
 })();
 
 // TEST 20 - validatore clinico centrale unico per archivio esistente e importazioni future.
@@ -6097,3 +6108,64 @@ const HealthExtractors = (() => {
   H.repairNarrativeDocumentData=(d={})=>H.canonicalizeClinicalDocument24(d);
   H.SEMANTIC_CLEANUP_VERSION=VERSION;
 })(HealthExtractors);
+
+// FIX28 - esami delle urine riconosciuti come tali e righe di interpretazione
+// tolte dagli esami. Regole generali applicate a ogni referto: alla lettura,
+// alla normalizzazione e alla rielaborazione automatica dei referti gia' letti.
+(function(H){
+  if(!H)return;
+  const VERSION='fix28-urine-bande-1';
+  const norm=v=>String(v??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLowerCase().replace(/μ/g,'µ').replace(/\s+/g,' ').trim();
+  const CELL_UNIT=/cellul[ae]?\s*\/\s*(?:µ|u|micro)?\s*l\b|\/\s*campo\b|per\s+campo\b|x\s*campo\b|ery\s*\/\s*(?:µ|u)?l\b|leu\s*\/\s*(?:µ|u)?l\b|\/\s*hpf\b|\/\s*lpf\b/;
+  const URINE_CTX=/\burin|sedimento|dipstick|chimico[- ]?fisic/;
+  const SEDIMENT_NAME=/cellul|cilindr|cristall|batter|lievit|muco|spermatozo|filament|miceti|trichomon/;
+  function evidenza(r={}){
+    const unit=norm(r.unit),section=norm(r.labSection),sample=norm(r.sample),line=norm(r.sourceLine);
+    const cellUnit=CELL_UNIT.test(unit)||CELL_UNIT.test(line);
+    const urineSection=URINE_CTX.test(section)||URINE_CTX.test(sample);
+    return {cellUnit,urineSection,urine:cellUnit||urineSection||/sedimento|urine\b/.test(line)};
+  }
+  function relabelRow(raw={}){
+    const r={...raw};const id=String(r.parameterId||'');const name=norm(r.parameterName||r.test||'');
+    const e=evidenza(r);
+    const isRbc=/^(?:rbc|urine_rbc)$/.test(id)||/^(?:eritrociti|emazie|globuli\s+rossi)\b/.test(name);
+    const isWbc=/^(?:wbc|urine_wbc)$/.test(id)||/^(?:leucociti|globuli\s+bianchi)\b/.test(name);
+    const cellRow=e.cellUnit||(e.urineSection&&/sedimento/.test(norm(r.labSection)+' '+norm(r.sourceLine)));
+    if(isRbc&&(e.cellUnit||e.urineSection)){r.parameterId='urine_rbc';r.parameterName='Eritrociti urinari';r.sample='Urine';r.labSection='Esame del sedimento urinario';r.urineRelabel=VERSION;return r;}
+    if(isWbc&&(e.cellUnit||e.urineSection)){r.parameterId='urine_wbc';r.parameterName='Leucociti urinari';r.sample='Urine';r.labSection='Esame del sedimento urinario';r.urineRelabel=VERSION;return r;}
+    if(SEDIMENT_NAME.test(name)&&cellRow){r.sample='Urine';r.labSection='Esame del sedimento urinario';return r;}
+    const unitKey=norm(r.unit).replace(/\s+/g,'');
+    if((id==='glucose_blood'||/^(?:glucosio|glicemia)\b/.test(name))&&e.urineSection){r.parameterId='urine_glucose';r.parameterName='Glucosio urinario';r.sample='Urine';r.labSection='Esame urine';r.urineRelabel=VERSION;return r;}
+    if((id==='hemoglobin'||/^(?:emoglobina|sangue)\b/.test(name))&&!/glicat|hba1c|plasma|sier|liber|sangue\s+intero/.test(name+' '+norm(r.sourceLine))&&(e.urineSection||/^mg\/dl$|^(?:ery|eri)\/?(?:µ|u)l$/.test(unitKey))){r.parameterId='urine_hemoglobin';r.parameterName='Emoglobina urinaria';r.sample='Urine';r.labSection='Esame urine';r.urineRelabel=VERSION;return r;}
+    return r;
+  }
+  function bandRow(r={}){return typeof H.isInterpretationBandName==='function'&&H.isInterpretationBandName(r.parameterName||r.test||'');}
+  function applica(doc){
+    if(!doc||typeof doc!=='object')return doc;
+    const tech=Array.isArray(doc.technicalReviewRows)?[...doc.technicalReviewRows]:[];let moved=0;
+    if(Array.isArray(doc.labValues)){
+      const out=[];
+      for(const v of doc.labValues){if(bandRow(v)){tech.push({kind:'numeric',test:v.parameterName||'',result:v.rawValue??v.value??'',unit:v.unit||'',reference:v.range?.raw||'',sourceLine:v.sourceLine||'',pageNumber:v.pageNumber,reviewReason:'Riga di interpretazione dei valori di riferimento',quarantinedBy:VERSION});moved++;continue;}out.push(relabelRow(v));}
+      doc.labValues=out;
+    }
+    if(Array.isArray(doc.qualitativeResults)){
+      const out=[];
+      for(const q of doc.qualitativeResults){if(bandRow(q)){tech.push({kind:'qualitative',test:q.test||'',result:q.result||'',unit:q.unit||'',reference:q.reference||'',sourceLine:q.sourceLine||'',pageNumber:q.pageNumber,reviewReason:'Riga di interpretazione dei valori di riferimento',quarantinedBy:VERSION});moved++;continue;}out.push(q);}
+      doc.qualitativeResults=out;
+    }
+    if(moved)doc.technicalReviewRows=tech;
+    if(Array.isArray(doc.tableRows)&&Array.isArray(doc.labValues)){
+      doc.tableRows=doc.tableRows.filter(t=>!bandRow({parameterName:t.test})).map(t=>{if(t.kind!=='numeric')return t;const m=doc.labValues.find(v=>v.urineRelabel&&String(v.sourceLine||'')===String(t.sourceLine||'')&&Number(v.value)===Number(t.value));return m?{...t,test:m.parameterName,labSection:m.labSection}:t;});
+    }
+    doc.urineRelabelVersion=VERSION;
+    return doc;
+  }
+  H.applyUrineAndBandRules=d=>applica(d);
+  const BASE_CANON=typeof H.canonicalizeClinicalDocument24==='function'?H.canonicalizeClinicalDocument24.bind(H):null;
+  if(BASE_CANON)H.canonicalizeClinicalDocument24=function(input={},options={}){const res=BASE_CANON(input,options)||{document:input};return {...res,document:applica(res.document||input)};};
+  const BASE_REPAIR=typeof H.repairLabDocumentData==='function'?H.repairLabDocumentData.bind(H):null;
+  if(BASE_REPAIR)H.repairLabDocumentData=function(doc={}){const res=BASE_REPAIR(doc)||{document:doc};return {...res,document:applica(res.document||doc)};};
+  const BASE_ANALYZE=typeof H.analyzeText==='function'?H.analyzeText.bind(H):null;
+  if(BASE_ANALYZE)H.analyzeText=function(...args){return applica(BASE_ANALYZE(...args));};
+  H.URINE_BAND_RULES_VERSION=VERSION;
+})(typeof HealthExtractors!=='undefined'?HealthExtractors:null);

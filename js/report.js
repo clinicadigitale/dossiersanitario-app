@@ -120,7 +120,11 @@ const HealthReport = (() => {
     if(!['lab','mixed'].includes(doc.documentMode) && doc.category!=='Esami di laboratorio'&&!complexLabs)return [];
     if(!complexLabs&&doc.documentMode==='mixed'&&doc.category!=='Esami di laboratorio'&&((doc.labValues||[]).length+(doc.qualitativeResults||[]).length)>200)return [];
     let repaired;
-    if(doc.referenceCompletionVersion===HealthExtractors.TEST24_VERSION&&doc.clinicalValidationVersion===HealthExtractors.TEST24_VERSION) repaired=doc;
+    if(doc.referenceCompletionVersion===HealthExtractors.TEST24_VERSION&&doc.clinicalValidationVersion===HealthExtractors.TEST24_VERSION){
+      // FIX28: le regole su esami delle urine e righe di interpretazione valgono
+      // anche per i referti letti prima, senza rileggerli.
+      repaired=HealthExtractors.applyUrineAndBandRules?HealthExtractors.applyUrineAndBandRules({...doc,labValues:(doc.labValues||[]).map(v=>({...v})),qualitativeResults:(doc.qualitativeResults||[]).map(q=>({...q})),technicalReviewRows:[...(doc.technicalReviewRows||[])],tableRows:Array.isArray(doc.tableRows)?doc.tableRows.map(t=>({...t})):doc.tableRows}):doc;
+    }
     else {
       repaired=HealthExtractors.canonicalizeClinicalDocument24?HealthExtractors.canonicalizeClinicalDocument24(doc,{forDisplay:true}).document:(HealthExtractors.repairLabDocumentData?HealthExtractors.repairLabDocumentData(doc).document:doc);
       HealthExtractors.completeReferences24?.([repaired],context.profile||{});

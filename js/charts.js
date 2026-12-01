@@ -243,7 +243,8 @@ const HealthCharts = (() => {
   function normalizedChartUnit(value={},raw={},doc={}) {
     const id=value.parameterId;const sourceLine=String(value.sourceLine||raw.sourceLine||'');const source=`${value.unit||raw.unit||''} ${sourceLine}`;
     let key=canonicalUnit(value.unit||raw.unit||'');
-    if(id==='urine_rbc'||id==='urine_wbc')return {key:'cells/µl',label:'cellule/µL'};
+    // Conte per campo microscopico e conte per µL non sono confrontabili: serie separate.
+    if(id==='urine_rbc'||id==='urine_wbc')return /\/\s*campo|per\s+campo|x\s*campo|\/\s*hpf|\bhpf\b/i.test(`${value.unit||raw.unit||''}`)||(!String(value.unit||raw.unit||'').trim()&&/\/\s*campo|\bhpf\b/i.test(sourceLine))?{key:'/campo',label:'/campo'}:{key:'cells/µl',label:'cellule/µL'};
     if(id==='urine_glucose'){const k=canonicalUnit(value.unit||raw.unit||sourceLine);return k==='mg/dl'?{key:'mg/dl',label:'mg/dL'}:null;}
     if(id==='urine_creatinine'){const k=canonicalUnit(value.unit||raw.unit||sourceLine);return k==='mg/dl'?{key:'mg/dl',label:'mg/dL'}:null;}
     if(PERCENT_COUNT_IDS.has(id))return {key:'%',label:'%'};
@@ -434,6 +435,80 @@ const HealthCharts = (() => {
     return out;
   }
 
+  // Un risultato "censurato" (es. "< 0,5") non e' un valore misurabile e non va
+  // nel grafico. Il segno < o > deve pero' stare davanti al RISULTATO, non al
+  // valore di riferimento (es. "65 cellule/uL <= 20"): prima la regola guardava
+  // qualunque < o > della riga e scartava anche i risultati validi.
+  function censoredResult(value={},raw={},sourceLine='',numeric=Number(value.value)){
+    const rawValue=String(value.rawValue??raw.rawValue??'').trim();
+    if(/^[<>≤≥]/.test(rawValue))return true;
+    const text=String(sourceLine||'').replace(/≤/g,'<=').replace(/≥/g,'>=');
+    if(!/[<>]/.test(text))return false;
+    const target=Number(numeric);
+    const hit=Number.isFinite(target)?numberTokens(text).find(n=>Math.abs(n.value-target)<=Math.max(1e-9,Math.abs(target)*1e-9)):null;
+    if(hit)return /[<>]=?\s*$/.test(text.slice(Math.max(0,hit.index-4),hit.index));
+    // Valore non ritrovato nella riga: resta la cautela precedente.
+    return /(?:^|\s)[<>]=?\s*\d/.test(text)&&!/(?:mg|g|ng|pg|µg|ug|mmol|µmol|umol|mEq|mUI|µUI|UI|U|mL\s*\/\s*min)\s*\//i.test(text);
+  }
+
+  // Emoglobina glicata: i laboratori la riportano in % (NGSP) o in mmol/mol
+  // (IFCC), spesso tutte e due. Le due letture sono lo stesso esame: un solo
+  // grafico, con la scelta dell'unita'. Nella vista di un'unita' compaiono
+  // anche le rilevazioni scritte nell'altra, convertite con l'equazione
+  // ufficiale IFCC-NGSP (NGSP% = 0,09148 x IFCC + 2,152) e segnate come convertite.
+  const HBA1C_SOURCE_IDS=new Set(['hba1c_percent','hba1c_mmol']);
+  const HBA1C_ID='hba1c';
+  const HBA1C_NAME='Emoglobina glicata (HbA1c)';
+  const pctToMmol=v=>Math.round((Number(v)-2.152)/0.09148);
+  const mmolToPct=v=>Math.round((0.09148*Number(v)+2.152)*10)/10;
+  const UNIT_CONVERSIONS={[HBA1C_ID]:{'%':{'mmol/mol':pctToMmol},'mmol/mol':{'%':mmolToPct}}};
+  function unifyParameters(rows=[]){
+    return rows.map(r=>HBA1C_SOURCE_IDS.has(r.parameterId)?{...r,sourceParameterId:r.parameterId,parameterId:HBA1C_ID,parameterName:HBA1C_NAME}:r);
+  }
+  function convertRangeWith(range,fn,unitLabel){
+    if(!range)return null;
+    const parsed=parseReference(range.raw||'');if(!parsed)return null;
+    const lower=Number.isFinite(parsed.lower)?fn(parsed.lower):null,upper=Number.isFinite(parsed.upper)?fn(parsed.upper):null;
+    let raw='';
+    if(Number.isFinite(lower)&&Number.isFinite(upper))raw=`${fmt(lower)} - ${fmt(upper)} ${unitLabel}`;
+    else if(Number.isFinite(upper))raw=`< ${fmt(upper)} ${unitLabel}`;
+    else if(Number.isFinite(lower))raw=`> ${fmt(lower)} ${unitLabel}`;
+    if(!raw)return null;
+    const out={semanticRaw:range.semanticRaw||range.raw||'',raw,low:lower,high:upper};
+    if(Number.isFinite(lower))out.min=lower;
+    if(Number.isFinite(upper))out.max=upper;
+    return out;
+  }
+  function labValueInOtherUnit(row={},unitKey='',expected=NaN){
+    // Referto con entrambe le unita': si usa il valore scritto dal laboratorio,
+    // se e' coerente con la conversione (tolleranza 0,3 % o 3 mmol/mol).
+    const text=`${row.rawValue||''} | ${row.sourceLine||''}`;
+    const re=unitKey==='%'?/(\d+(?:[.,]\d+)?)\s*%/g:unitKey==='mmol/mol'?/(\d+(?:[.,]\d+)?)\s*mmol\s*\/\s*mol/gi:null;
+    if(!re)return null;
+    const tol=unitKey==='%'?0.3:3;
+    for(const m of text.matchAll(re)){const n=Number(m[1].replace(',','.'));if(Number.isFinite(n)&&(!Number.isFinite(expected)||Math.abs(n-expected)<=tol))return n;}
+    return null;
+  }
+  function seriesFor(rows=[],parameterId='',unitKey=''){
+    const own=rows.filter(r=>r.parameterId===parameterId&&r.unitKey===unitKey);
+    const conv=UNIT_CONVERSIONS[parameterId];if(!conv)return own;
+    const have=new Set(own.map(r=>`${r.documentId}|${r.clinicalDate||''}`));
+    const extra=[];
+    for(const r of rows){
+      if(r.parameterId!==parameterId||r.unitKey===unitKey)continue;
+      const fn=conv[r.unitKey]?.[unitKey];if(!fn)continue;
+      const k=`${r.documentId}|${r.clinicalDate||''}`;if(have.has(k))continue;have.add(k);
+      const fromLab=labValueInOtherUnit(r,unitKey,fn(r.value));
+      const value=Number.isFinite(fromLab)?fromLab:fn(r.value);if(!Number.isFinite(value))continue;
+      const label=displayUnit(unitKey);
+      const range=convertRangeWith(r.range,fn,label);
+      let status=r.status||'';
+      if(range&&typeof HealthExtractors.statusFromRange==='function'){try{status=HealthExtractors.statusFromRange(value,range,'')||status;}catch{}}
+      extra.push({...r,value,unitKey,unit:label,range,status,convertedFrom:Number.isFinite(fromLab)?null:{value:r.value,unit:r.unit}});
+    }
+    return [...own,...extra];
+  }
+
   function collect(documents=[]) {
     const rows=[]; const seen=new Set();
     for(const d of documents){
@@ -454,7 +529,7 @@ const HealthCharts = (() => {
         if(!unitInfo?.key)continue;
         const sourcedValue=measuredValueFromSource(sourceLine,unitInfo.key);
         if(Number.isFinite(sourcedValue))recoveredValue=sourcedValue;
-        else if(/(?:^|\s)[<>]=?\s*\d/.test(sourceLine)&&!/(?:mg|g|ng|pg|µg|ug|mmol|µmol|umol|mEq|mUI|µUI|UI|U|mL\s*\/\s*min)\s*\//i.test(sourceLine))continue;
+        else if(censoredResult(v,raw,sourceLine,recoveredValue))continue;
         recoveredValue=referenceGuidedRepair(recoveredValue,v,unitInfo.key,sourceLine);
         if(unitInfo.key==='%'&&(recoveredValue<0||recoveredValue>100))continue;
         if(!plausibleCountValue(v.parameterId,recoveredValue))continue;
@@ -484,7 +559,7 @@ const HealthCharts = (() => {
         rows.push(row);
       }
     }
-    return filterWeakOutliers(suppressWeakDuplicateRows(rows)).map(r=>{const x={...r};delete x._graphSourceQuality;delete x._graphSourceSupported;return x;});
+    return unifyParameters(filterWeakOutliers(suppressWeakDuplicateRows(rows)).map(r=>{const x={...r};delete x._graphSourceQuality;delete x._graphSourceSupported;return x;}));
   }
 
   function groupParameters(rows=[]) {
@@ -494,7 +569,15 @@ const HealthCharts = (() => {
       const item=map.get(r.parameterId);item.count++;if(r.clinicalDate)item.datedCount++;
       const uk=r.unitKey;const unit=item.unitMap.get(uk)||{key:uk,label:r.unit,count:0};unit.count++;item.unitMap.set(uk,unit);
     }
-    return [...map.values()].filter(x=>x.datedCount>0).map(x=>({id:x.id,name:x.name,count:x.count,datedCount:x.datedCount,units:[...x.unitMap.values()].sort((a,b)=>b.count-a.count)})).sort((a,b)=>a.name.localeCompare(b.name));
+    for(const item of map.values()){
+      const conv=UNIT_CONVERSIONS[item.id];if(!conv)continue;
+      // Ogni unita' mostra tutte le rilevazioni (alcune convertite): conteggi coerenti.
+      for(const from of Object.keys(conv))for(const to of Object.keys(conv[from]))if(item.unitMap.has(from)&&!item.unitMap.has(to))item.unitMap.set(to,{key:to,label:displayUnit(to),count:0,own:0});
+      for(const u of item.unitMap.values()){u.own=rows.filter(r=>r.parameterId===item.id&&r.unitKey===u.key).length;u.count=seriesFor(rows,item.id,u.key).length;}
+      item.count=Math.max(...[...item.unitMap.values()].map(u=>u.count));
+      item.datedCount=Math.min(item.datedCount,item.count);
+    }
+    return [...map.values()].filter(x=>x.datedCount>0).map(x=>({id:x.id,name:x.name,count:x.count,datedCount:x.datedCount,units:[...x.unitMap.values()].sort((a,b)=>b.count-a.count||(b.own||0)-(a.own||0)).map(u=>({key:u.key,label:u.label,count:u.count}))})).sort((a,b)=>a.name.localeCompare(b.name));
   }
 
   function parseReference(raw='') {
@@ -642,5 +725,5 @@ const HealthCharts = (() => {
     return `<div class="chart-visual"><svg class="health-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(opts.ariaLabel||'Grafico andamento temporale')}">${grid}${refLines}<line x1="${pad.l}" y1="${height-pad.b}" x2="${width-pad.r}" y2="${height-pad.b}" class="chart-axis"/>${drawn}${labels}<text x="${width/2}" y="${height-12}" text-anchor="middle" class="chart-axis-title">Data</text><text transform="translate(${axisGeometry.titleX} ${height/2}) rotate(-90)" text-anchor="middle" class="chart-axis-title chart-y-axis-title">${esc(opts.axisLabel||opts.unit||'Valore')}</text></svg></div><div class="monitor-chart-legend">${seriesLegend}${referenceLegend}</div>`;
   }
 
-  return {collect,groupParameters,svg,timelineSvg,dateLabel,fmt,parseReference,referenceForSeries,plausibleParameterLabel,timeTicks:tickDates,timeTickLabel:tickLabel};
+  return {collect,groupParameters,seriesFor,svg,timelineSvg,dateLabel,fmt,parseReference,referenceForSeries,plausibleParameterLabel,timeTicks:tickDates,timeTickLabel:tickLabel};
 })();
