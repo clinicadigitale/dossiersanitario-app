@@ -3,8 +3,8 @@
 const HealthExtractors = (() => {
   const PARAMS = [
     {id:'glucose_blood', name:'Glicemia', sample:'Sangue', aliases:['glicemia','glucosio plasmatico','glucosio sangue','glucose','glucosio'], units:['mg/dl','mmol/l']},
-    {id:'hba1c_mmol', name:'Emoglobina glicata (HbA1c)', sample:'Sangue', aliases:['emoglobina glicata','hba1c'], units:['mmol/mol']},
-    {id:'hba1c_percent', name:'Emoglobina glicata (HbA1c)', sample:'Sangue', aliases:['emoglobina glicata','hba1c'], units:['%']},
+    {id:'hba1c_mmol', name:'Emoglobina glicata (HbA1c)', sample:'Sangue', aliases:['emoglobina glicata','emoglobina glicosilata','hb glicata','hb glicosilata','hgb glicata','glicoemoglobina','hb a1c','hba1c','hba 1c'], units:['mmol/mol']},
+    {id:'hba1c_percent', name:'Emoglobina glicata (HbA1c)', sample:'Sangue', aliases:['emoglobina glicata','emoglobina glicosilata','hb glicata','hb glicosilata','hgb glicata','glicoemoglobina','hb a1c','hba1c','hba 1c'], units:['%']},
     {id:'creatinine_blood', name:'Creatinina ematica', sample:'Sangue', aliases:['creatininemia','creatinina sierica','creatinina sangue','creatinina'], units:['mg/dl','µmol/l','umol/l']},
     {id:'creatinine_urine', name:'Creatinina urinaria', sample:'Urine', aliases:['creatinina urinaria','creatininuria'], units:['mg/dl','mg/24h','g/24h']},
     {id:'egfr', name:'eGFR', sample:'Sangue', aliases:['egfr (ckd-epi)','egfr ckd-epi','filtrato glomerulare','gfr','egfr'], units:['ml/min/1,73 m²','ml/min/1.73 m2','ml/min','ml/min/1,73m²']},
@@ -6135,7 +6135,13 @@ const HealthExtractors = (() => {
     if(isWbc&&(e.cellUnit||e.urineSection)){r.parameterId='urine_wbc';r.parameterName='Leucociti urinari';r.sample='Urine';r.labSection='Esame del sedimento urinario';r.urineRelabel=VERSION;return r;}
     if(SEDIMENT_NAME.test(name)&&cellRow){r.sample='Urine';r.labSection='Esame del sedimento urinario';return r;}
     const unitKey=norm(r.unit).replace(/\s+/g,'');
-    if((id==='glucose_blood'||/^(?:glucosio|glicemia)\b/.test(name))&&e.urineSection){r.parameterId='urine_glucose';r.parameterName='Glucosio urinario';r.sample='Urine';r.labSection='Esame urine';r.urineRelabel=VERSION;return r;}
+    const refText=String(r.range?.raw||r.reference||'').replace(/,/g,'.');
+    const refLower=(()=>{const m=refText.match(/(-?\d+(?:\.\d+)?)\s*(?:-|a)\s*(-?\d+(?:\.\d+)?)/);if(m)return Math.min(Number(m[1]),Number(m[2]));const g=refText.match(/(?:>|>=|≥)\s*(\d+(?:\.\d+)?)/);return g?Number(g[1]):NaN;})();
+    const isGlucose=/^(?:glucose_blood|urine_glucose|custom_glucosio)$/.test(id)||/^(?:glucosio|glicemia)\b/.test(name);
+    // Glucosio con intervallo da glicemia (es. 70 - 99): e' nel sangue, anche se messo tra le urine.
+    if(isGlucose&&Number.isFinite(refLower)&&refLower>=40&&!/urin/.test(norm(r.sample)+' '+norm(r.sourceLine))){r.parameterId='glucose_blood';r.parameterName='Glicemia';r.sample='Sangue';r.labSection='Metabolismo glucidico';delete r.urineRelabel;return r;}
+    if(/^hba1c_/.test(id)||/glicat|glicosilat|hba\s*1c|glicoemoglobina/.test(name)){if(!r.labSection||/^(?:Emocromo|Altri esami di laboratorio|Esame urine)$/.test(r.labSection))r.labSection='Metabolismo glucidico';return r;}
+    if((id==='glucose_blood'||/^(?:glucosio|glicemia)\b/.test(name))&&e.urineSection&&!(Number.isFinite(refLower)&&refLower>=40)){r.parameterId='urine_glucose';r.parameterName='Glucosio urinario';r.sample='Urine';r.labSection='Esame urine';r.urineRelabel=VERSION;return r;}
     if((id==='hemoglobin'||/^(?:emoglobina|sangue)\b/.test(name))&&!/glicat|hba1c|plasma|sier|liber|sangue\s+intero/.test(name+' '+norm(r.sourceLine))&&(e.urineSection||/^mg\/dl$|^(?:ery|eri)\/?(?:µ|u)l$/.test(unitKey))){r.parameterId='urine_hemoglobin';r.parameterName='Emoglobina urinaria';r.sample='Urine';r.labSection='Esame urine';r.urineRelabel=VERSION;return r;}
     return r;
   }

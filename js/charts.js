@@ -8,6 +8,7 @@ const HealthCharts = (() => {
 
   function cleanUnit(raw='') {
     let s=String(raw||'').replace(/[<>*≤≥]+/g,' ').replace(/μ/g,'µ').trim();
+    if(/mmol[ie]?\s*\/\s*mol[ie]?\b/i.test(s))return 'mmol/mol';
     const candidates=[
       /(?:mg|g|ng|pg|µg|ug)\s*\/\s*(?:dl|ml|l)/i,/mmol\s*\/\s*l/i,/µ?mol\s*\/\s*l/i,
       /(?:m|µ)?ui\s*\/\s*(?:l|ml)/i,/miu\s*\/\s*l/i,/u[i]?\s*\/\s*l/i,/u\s*\/\s*l/i,
@@ -177,8 +178,8 @@ const HealthCharts = (() => {
   }
 
   function urineCellContext(value={},raw={},doc={}) {
-    const local=`${value.sample||raw.sample||''} ${value.labSection||raw.labSection||''} ${value.sourceLine||raw.sourceLine||''}`.toLowerCase().replace(/μ/g,'µ');
-    return /(?:urine?|urinari|sedimento)/i.test(local)||/cellule\s*\/\s*[µu?]?l/i.test(local)||/fino\s+a\s*\d/i.test(local);
+    const local=`${value.sample||raw.sample||''} ${value.labSection||raw.labSection||''} ${value.sourceLine||raw.sourceLine||''} ${value.unit||''} ${raw.unit||''}`.toLowerCase().replace(/μ/g,'µ');
+    return /(?:urine?|urinari|sedimento)/i.test(local)||/cellul[ae]?\s*\/\s*(?:µ|u|micro)?\s*l\b|\/\s*campo\b|per\s+campo\b|\/\s*hpf\b|(?:ery|leu)\s*\/\s*(?:µ|u)?l\b/i.test(local)||/fino\s+a\s*\d/i.test(local);
   }
 
 
@@ -191,8 +192,10 @@ const HealthCharts = (() => {
 
   function urineGlucoseContext(value={},raw={},doc={}) {
     const local=`${value.sample||raw.sample||''} ${value.labSection||raw.labSection||''} ${value.sourceLine||raw.sourceLine||''}`;
-    if(/urine?|urinari|esame\s+urine/i.test(local))return true;
     const ref=parseReference(value.range?.raw||raw.range?.raw||'');
+    // Intervallo da glicemia (es. 70 - 99): e' glucosio nel sangue, qualunque sezione.
+    if(Number.isFinite(ref?.lower)&&ref.lower>=40)return false;
+    if(/urine?|urinari|esame\s+urine/i.test(local))return true;
     return urinePageContext(value,raw,doc)&&Number.isFinite(ref?.upper)&&ref.upper<=20;
   }
 
@@ -511,8 +514,11 @@ const HealthCharts = (() => {
 
   function collect(documents=[]) {
     const rows=[]; const seen=new Set();
-    for(const d of documents){
-      if(!isEligibleDocument(d))continue;
+    for(const original of documents){
+      if(!isEligibleDocument(original))continue;
+      // Stesse regole della lettura (esami delle urine, righe di interpretazione)
+      // anche sui referti letti prima, senza modificarli.
+      const d=typeof HealthExtractors.applyUrineAndBandRules==='function'&&Array.isArray(original?.labValues)?HealthExtractors.applyUrineAndBandRules({...original,labValues:original.labValues.map(v=>({...v})),qualitativeResults:(original.qualitativeResults||[]).map(q=>({...q})),technicalReviewRows:[...(original.technicalReviewRows||[])],tableRows:Array.isArray(original.tableRows)?original.tableRows.map(t=>({...t})):original.tableRows}):original;
       for(const raw of d.labValues||[]){
         if(raw?.graphEligible===false)continue;
         let v=HealthExtractors.canonicalizeLabValue(raw);
