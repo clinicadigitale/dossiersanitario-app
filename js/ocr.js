@@ -81,8 +81,9 @@ const OCRService = (() => {
     } finally { clearTimeout(timeout); }
   }
 
-  async function analyzeFile(file,onProgress=()=>{},nomeOriginale='') {
+  async function analyzeFile(file,onProgress=()=>{},nomeOriginale='',opzioni={}) {
     file=await conNome(file,nomeOriginale);
+    const inizio=Date.now();
     onProgress({stage:'upload',progress:1,processedPages:0,totalPages:0,message:'Invio del documento al motore del Dossier'});
     const controller=new AbortController();
     const timeout=setTimeout(()=>controller.abort(),45*60*1000);
@@ -94,7 +95,8 @@ const OCRService = (() => {
           headers:{
             'Content-Type':'application/octet-stream',
             'X-File-Name':encodeURIComponent(file.name),
-            'X-Mime-Type':file.type||'application/octet-stream'
+            'X-Mime-Type':file.type||'application/octet-stream',
+            ...(opzioni.deep?{'X-Lettura':'approfondita'}:{})
           },
           body:file,
           signal:controller.signal
@@ -127,11 +129,24 @@ const OCRService = (() => {
           if(data.error||!data.ok)throw new Error(data.error||'OCR non riuscito');
           const result=data.result;
           if(!result?.ok)throw new Error(result?.error||'Risultato OCR non disponibile');
+          registraTempo(result,(Date.now()-inizio)/1000,!!opzioni.deep);
           return result;
         }
       }
     } finally { clearTimeout(timeout); }
   }
 
-  return {health,analyzeFile};
+  // Tempo medio di lettura per pagina scansionata su questo dispositivo: serve a stimare
+  // quanto durera' la lettura approfondita.
+  function registraTempo(result,secondi,approfondita){
+    try{const pagine=Number(result?.ocrPages??Math.max(0,Number(result?.pageCount||0)-Number(result?.nativePages||0)));if(!(pagine>0)||!(secondi>0))return;
+      const perPagina=secondi/pagine/(approfondita?2.7:1);const k='dossierSecondiPerPaginaOcr';const prima=Number(localStorage.getItem(k));
+      localStorage.setItem(k,String(Number.isFinite(prima)&&prima>0?prima*0.6+perPagina*0.4:perPagina));}catch(_e){}
+  }
+  function stimaLetturaApprofondita(pagineOcr){
+    let perPagina=Number(localStorage.getItem('dossierSecondiPerPaginaOcr'));
+    if(!(perPagina>0)){const telefono=(()=>{try{return matchMedia('(pointer: coarse)').matches;}catch(_e){return false;}})();perPagina=telefono?40:15;}
+    return Math.max(30,Math.round(Math.max(1,Number(pagineOcr)||1)*perPagina*2.7));
+  }
+  return {health,analyzeFile,stimaLetturaApprofondita};
 })();

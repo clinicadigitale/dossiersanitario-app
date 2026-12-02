@@ -17,7 +17,7 @@ function caricaPdfium(){
   if(pdfium)return pdfium;
   pdfium=(async()=>{
     const dir=BASE+'ponte/pdfium/';
-    importScripts(BASE+'ponte/pdfium_ponte.js?v=web6');
+    importScripts(BASE+'ponte/pdfium_ponte.js?v=web7');
     const src=await (await fetch(dir+'pdfium.js?v=7947',{cache:'force-cache'})).text();
     const M=await new Promise((ok,ko)=>{const m={locateFile:p=>dir+p+'?v=7947',onRuntimeInitialized:()=>ok(m),onAbort:ko,print:()=>{},printErr:()=>{}};
       new Function('Module',src+'\nModule.FS=FS;')(m);});

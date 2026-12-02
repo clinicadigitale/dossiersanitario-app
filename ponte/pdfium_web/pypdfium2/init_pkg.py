@@ -149,6 +149,13 @@ class PdfPage:
             raise PdfiumError("Failed to create bitmap.")
         return PdfBitmap(bytes(buf.to_py()), width, height, width * 3, bool(rev_byteorder))
 
+    def image_coverage(self):
+        # parte della pagina coperta dall'immagine piu' grande (scansione)
+        try:
+            return float(_ponte().coperturaImmagini(self.raw))
+        except Exception:
+            return 0.0
+
     def close(self):
         if self.raw:
             for kid in self._kids:

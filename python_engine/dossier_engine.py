@@ -531,13 +531,121 @@ def _meaningful_native(text: str, lines: list[dict[str, Any]]) -> bool:
     return chars >= 80 and alnum >= 55 and len(lines) >= 4
 
 
-def extract_document(path: str | os.PathLike[str], progress_callback=None) -> dict[str, Any]:
+_NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def _numbers_of(text: str) -> list[str]:
+    return sorted(m.group(0).replace(",", ".").lstrip("0") or "0" for m in _NUM_RE.finditer(str(text or "")))
+
+
+def _ocr_deep_pass(page: Any, base_size: tuple[int, int]) -> tuple[list[dict[str, Any]], str, float]:
+    """Seconda lettura di una pagina scansionata: risoluzione piu' alta e contrasto
+    locale normalizzato. Le coordinate vengono riportate a quelle della prima lettura,
+    cosi' le due letture si confrontano riga per riga."""
+    image = _render_pdf_page(page, scale=4.2)
+    variant = image
+    if Image is not None:
+        try:
+            import numpy as np
+            import cv2
+            gray_arr = np.asarray(ImageOps.grayscale(image), dtype=np.uint8)
+            background = cv2.GaussianBlur(gray_arr, (0, 0), sigmaX=25, sigmaY=25)
+            background = np.maximum(background, 1)
+            normalized = cv2.divide(gray_arr, background, scale=245)
+            clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+            variant = Image.fromarray(clahe.apply(normalized)).convert("RGB")
+        except Exception:
+            gray = ImageOps.autocontrast(ImageOps.grayscale(image), cutoff=0.2)
+            variant = ImageEnhance.Sharpness(gray).enhance(1.45).convert("RGB")
+    lines, text, quality = _ocr_image(variant, pass_name="RapidOCR ONNX · lettura approfondita")
+    w2, h2 = variant.size
+    cap = min(1.0, 3200 / max(w2, h2))
+    ratio = float(base_size[0]) / max(1.0, w2 * cap)
+    scaled: list[dict[str, Any]] = []
+    for row in lines:
+        item = dict(row)
+        for k in ("x", "y", "width", "height"):
+            item[k] = round(float(item.get(k) or 0.0) * ratio, 2)
+        item["words"] = [{**w, **{k: round(float(w.get(k) or 0.0) * ratio, 2) for k in ("x", "y", "width", "height")}} for w in (row.get("words") or [])]
+        scaled.append(item)
+    return scaled, text, quality
+
+
+def _page_looks_scanned(page: Any) -> bool:
+    """Pagina con testo ma ricavata da una scansione (strato di testo di un altro OCR):
+    un'immagine copre quasi tutta la pagina."""
+    try:
+        if hasattr(page, "image_coverage"):
+            return float(page.image_coverage()) >= 0.6
+        import pypdfium2.raw as pdfium_c
+        W, H = float(page.get_width()), float(page.get_height())
+        best = 0.0
+        for obj in page.get_objects(filter=(pdfium_c.FPDF_PAGEOBJ_IMAGE,), max_depth=2):
+            l, b, r, t = obj.get_bounds() if hasattr(obj, "get_bounds") else obj.get_pos()
+            best = max(best, max(0.0, r - l) * max(0.0, t - b))
+        return W > 0 and H > 0 and best / (W * H) >= 0.6
+    except Exception:
+        return False
+
+
+def _native_vs_ocr(native: list[dict[str, Any]], ocr: list[dict[str, Any]], ratio: float, page_number: int) -> list[dict[str, Any]]:
+    """Confronta ogni riga dello strato di testo del PDF con la riga letta dal nostro OCR
+    alla stessa altezza: se i numeri non coincidono, la riga va verificata."""
+    out: list[dict[str, Any]] = []
+    for a in native:
+        na = _numbers_of(a.get("text") or "")
+        if not na:
+            continue
+        y0 = float(a.get("y") or 0.0) * ratio
+        y1 = y0 + max(1.0, float(a.get("height") or 0.0) * ratio)
+        x0 = float(a.get("x") or 0.0) * ratio
+        x1 = x0 + float(a.get("width") or 0.0) * ratio
+        row = [b for b in ocr if y0 - 4 <= float(b.get("y") or 0.0) + float(b.get("height") or 0.0) / 2.0 <= y1 + 4
+               and float(b.get("x") or 0.0) < x1 + 8 and float(b.get("x") or 0.0) + float(b.get("width") or 0.0) > x0 - 8]
+        if not row:
+            continue
+        text_b = " ".join(str(b.get("text") or "") for b in sorted(row, key=lambda b: float(b.get("x") or 0.0)))
+        nb = _numbers_of(text_b)
+        if nb and nb != na:
+            out.append({"page": page_number, "a": str(a.get("text") or ""), "b": text_b})
+    return out
+
+
+def _reading_discrepancies(first: list[dict[str, Any]], second: list[dict[str, Any]], page_number: int) -> list[dict[str, Any]]:
+    """Righe in cui le due letture danno numeri diversi: sono i punti da far verificare."""
+    out: list[dict[str, Any]] = []
+    for a in first:
+        na = _numbers_of(a.get("text") or "")
+        if not na:
+            continue
+        match = None
+        best = -1.0
+        for b in second:
+            if not _ocr_same_geometric_line(a, b):
+                continue
+            ax0 = float(a.get("x") or 0.0); ax1 = ax0 + float(a.get("width") or 0.0)
+            bx0 = float(b.get("x") or 0.0); bx1 = bx0 + float(b.get("width") or 0.0)
+            ov = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+            if ov > best:
+                best = ov; match = b
+        if match is None:
+            continue
+        nb = _numbers_of(match.get("text") or "")
+        if nb and nb != na:
+            out.append({"page": page_number, "a": str(a.get("text") or ""), "b": str(match.get("text") or "")})
+    return out
+
+
+def extract_document(path: str | os.PathLike[str], progress_callback=None, deep: bool = False) -> dict[str, Any]:
     p = Path(path)
     ext = p.suffix.lower()
     pages: list[dict[str, Any]] = []
     full_parts: list[str] = []
     native_pages = 0
     ocr_pages = 0
+    discrepancies: list[dict[str, Any]] = []
+    scanned_text_pages = 0
+    verified_pages = 0
 
     if ext == ".pdf":
         if pdfium is None:
@@ -554,12 +662,47 @@ def extract_document(path: str | os.PathLike[str], progress_callback=None) -> di
                 selected = "Testo PDF nativo con coordinate"
                 quality = 99.0
                 native_pages += 1
+                if _page_looks_scanned(page):
+                    scanned_text_pages += 1
+                    if deep:
+                        # scansione con lo strato di testo di un altro OCR: il testo resta quello,
+                        # ma ogni riga con numeri viene confrontata con due nostre letture
+                        if progress_callback:
+                            progress_callback({"stage": "pages", "progress": round(5 + ((idx + 0.5) / max(1, total)) * 83, 1), "processedPages": idx, "totalPages": total, "message": f"Pagina {idx+1} di {total} · verifica con due letture"})
+                        try:
+                            image = _render_pdf_page(page, scale=3.2)
+                            l1, t1, q1 = _ocr_image(image)
+                            base_w, base_h = _prepare_image(image).size
+                            l2, t2, q2 = _ocr_deep_pass(page, (base_w, base_h))
+                            fused, ft, fq = _ocr_fuse_photo_passes([("standard", l1, t1, q1), ("approfondita", l2, t2, q2)])
+                            ratio = float(base_w) / max(1.0, width)
+                            page_disc = _native_vs_ocr(lines, fused, ratio, idx + 1)
+                            verified_pages += 1
+                            # il testo resta quello del PDF (la struttura delle tabelle si legge meglio);
+                            # le righe che le nostre letture vedono diversamente vanno verificate,
+                            # con la seconda lettura mostrata all'utente
+                            selected = "Testo PDF nativo · verificato con 2 letture"
+                            discrepancies.extend(page_disc)
+                        except Exception as exc:
+                            print(f"Verifica approfondita non riuscita a pagina {idx+1}: {exc}")
             else:
                 image = _render_pdf_page(page, scale=3.2)
                 lines, text, quality = _ocr_image(image)
                 width, height = image.size
                 selected = "RapidOCR ONNX"
                 ocr_pages += 1
+                if deep:
+                    if progress_callback:
+                        progress_callback({"stage": "pages", "progress": round(5 + ((idx + 0.5) / max(1, total)) * 83, 1), "processedPages": idx, "totalPages": total, "message": f"Pagina {idx+1} di {total} · seconda lettura approfondita"})
+                    try:
+                        base_w, base_h = _prepare_image(image).size
+                        lines2, text2, quality2 = _ocr_deep_pass(page, (base_w, base_h))
+                        page_discrepancies = _reading_discrepancies(lines, lines2, idx + 1)
+                        lines, text, quality = _ocr_fuse_photo_passes([("standard", lines, text, quality), ("approfondita", lines2, text2, quality2)])
+                        selected = "RapidOCR ONNX · lettura approfondita (2 passaggi)"
+                        discrepancies.extend(page_discrepancies)
+                    except Exception as exc:
+                        print(f"Lettura approfondita non riuscita a pagina {idx+1}: {exc}")
             full_parts.append(f"=== PAGINA {idx+1} ===\n{text}")
             signature = (f"pagina {idx+1} " + text).encode("utf-8", "ignore")
             pages.append({
@@ -587,7 +730,9 @@ def extract_document(path: str | os.PathLike[str], progress_callback=None) -> di
         )
         return {
             "text": "\n\n".join(full_parts), "pages": pages, "pageCount": total, "processedPages": total,
-            "warning": None, "engine": engine, "nativePages": native_pages,
+            "warning": None, "engine": engine, "nativePages": native_pages, "ocrPages": ocr_pages,
+            "scannedPages": ocr_pages + scanned_text_pages,
+            "deepReading": bool(deep and (ocr_pages or verified_pages)), "readingDiscrepancies": discrepancies[:3000],
         }
 
     if Image is None:
@@ -3190,8 +3335,8 @@ _test23_v2_base_analyze_document_v420 = analyze_document_v420
 def analyze_document_v420(extracted: dict[str, Any], file_name: str = "") -> dict[str, Any]:
     return _test23_v2_postprocess_analysis(_test23_v2_base_analyze_document_v420(extracted, file_name), file_name)
 
-def analyze_path(path: str | os.PathLike[str], file_name: str | None = None, progress_callback=None) -> dict[str, Any]:
-    extracted = extract_document(path, progress_callback=progress_callback)
+def analyze_path(path: str | os.PathLike[str], file_name: str | None = None, progress_callback=None, deep: bool = False) -> dict[str, Any]:
+    extracted = extract_document(path, progress_callback=progress_callback, deep=deep)
     if progress_callback:
         progress_callback({"stage": "analysis", "progress": 91, "processedPages": extracted.get("processedPages", 0), "totalPages": extracted.get("pageCount", 0), "message": "Classificazione e pulizia clinica"})
     analysis = analyze_document_v420(extracted, file_name or os.path.basename(str(path)))

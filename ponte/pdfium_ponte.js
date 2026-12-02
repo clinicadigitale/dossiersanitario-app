@@ -25,6 +25,10 @@ function creaPdfiumPonte(M,caratteri){
     bmpFill:c('FPDFBitmap_FillRect','number',['number','number','number','number','number','number']),
     bmpDestroy:c('FPDFBitmap_Destroy',null,['number']),
     render:c('FPDF_RenderPageBitmap',null,['number','number','number','number','number','number','number','number']),
+    countObjects:c('FPDFPage_CountObjects','number',['number']),
+    getObject:c('FPDFPage_GetObject','number',['number','number']),
+    objType:c('FPDFPageObj_GetType','number',['number']),
+    objBounds:c('FPDFPageObj_GetBounds','number',['number','number','number','number','number']),
   };
   // Caratteri da usare per i font non incorporati nei PDF (come i caratteri di Windows per l'exe).
   // Si possono aggiungere anche dopo: la libreria viene riavviata con la nuova cartella.
@@ -75,6 +79,12 @@ function creaPdfiumPonte(M,caratteri){
     },
     // l, r, b, t come FPDFText_GetCharBox
     riquadro(t,i){const p=M._malloc(32);const ok=f.charBox(t,i,p,p+8,p+16,p+24);const v=M.HEAPF64.slice(p>>3,(p>>3)+4);M._free(p);return [ok,v[0],v[1],v[2],v[3]];},
+    // parte della pagina coperta da immagini (1 = tutta): una scansione con testo di un altro OCR
+    coperturaImmagini(pagina){
+      try{const n=f.countObjects(pagina);const W=f.pageW(pagina),H=f.pageH(pagina);if(!(W>0&&H>0))return 0;let area=0;const p=M._malloc(16);
+        for(let i=0;i<n;i++){const o=f.getObject(pagina,i);if(!o||f.objType(o)!==3)continue;if(!f.objBounds(o,p,p+4,p+8,p+12))continue;const v=M.HEAPF32.slice(p>>2,(p>>2)+4);area=Math.max(area,Math.max(0,v[2]-v[0])*Math.max(0,v[3]-v[1]));}
+        M._free(p);return Math.min(1,area/(W*H));}catch(_e){return 0;}
+    },
     // come PdfPage.render di pypdfium2 con le impostazioni di base: BGR, fondo bianco, FPDF_ANNOT
     disegna(pagina,larg,alt,flags){
       const stride=larg*3,dim=stride*alt;const buf=M._malloc(dim);

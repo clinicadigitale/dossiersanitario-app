@@ -2699,7 +2699,7 @@ def _update_ocr_job(job_id: str, **values):
         job.update(values)
         job["updatedAt"] = time.time()
 
-def _run_ocr_job(job_id: str, temp_path: str, original_name: str):
+def _run_ocr_job(job_id: str, temp_path: str, original_name: str, deep: bool = False):
     started = time.perf_counter()
     def progress(info):
         data = dict(info or {})
@@ -2712,7 +2712,7 @@ def _run_ocr_job(job_id: str, temp_path: str, original_name: str):
             totalPages=int(data.get("totalPages", 0) or 0),
         )
     try:
-        result = analyze_path(temp_path, original_name, progress_callback=progress)
+        result = analyze_path(temp_path, original_name, progress_callback=progress, deep=deep)
         result.update({
             "ok": True,
             "language": "it-Latn",
@@ -3017,7 +3017,7 @@ class CommonHeadersMixin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-File-Name, X-Mime-Type, X-Remote-Path, X-Dossier-Request, X-Dossier-Session, X-Dossier-Client, X-Doctor-Export-Id, X-Relative-Path, X-Optimize-Medical")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-File-Name, X-Mime-Type, X-Remote-Path, X-Dossier-Request, X-Dossier-Session, X-Dossier-Client, X-Doctor-Export-Id, X-Relative-Path, X-Optimize-Medical, X-Lettura")
         self.send_header("Access-Control-Expose-Headers", "Content-Disposition")
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
@@ -4928,7 +4928,8 @@ class ApiHandler(CommonHeadersMixin, BaseHTTPRequestHandler):
                     "message": "Documento ricevuto, avvio analisi", "processedPages": 0, "totalPages": 0,
                     "result": None, "error": "", "createdAt": now, "updatedAt": now,
                 }
-            threading.Thread(target=_run_ocr_job, args=(job_id, temp_path, original_name), daemon=True, name=f"ocr-{job_id[:8]}").start()
+            deep = str(self.headers.get("X-Lettura", "") or "").strip().lower() == "approfondita"
+            threading.Thread(target=_run_ocr_job, args=(job_id, temp_path, original_name, deep), daemon=True, name=f"ocr-{job_id[:8]}").start()
             temp_path = None
             self.send_json(202, {"ok": True, "jobId": job_id, "progress": 2, "message": "Analisi avviata"})
         except Exception as exc:
