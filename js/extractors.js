@@ -6301,6 +6301,9 @@ const HealthExtractors = (() => {
     if(!doc||typeof doc!=='object')return doc;
     // chiave stabile di ogni valore, ricavata dalla riga salvata (serve per conferme e correzioni)
     if(Array.isArray(doc.labValues))doc.labValues=doc.labValues.map((v,i)=>v&&!v._k?{...v,_k:v.id||`r${i}_${String(v.sourceLine||v.parameterName||'').toLowerCase().replace(/[^a-z0-9]+/g,'').slice(0,40)}`}:v);
+    // "Correzione manuale" scritto dal vecchio salvataggio della scheda al posto della riga
+    // del referto, anche su righe mai modificate: non e' una correzione, la scritta si toglie
+    if(Array.isArray(doc.labValues))doc.labValues=doc.labValues.map(v=>v&&!v.editedByUser&&/^\s*correzione manuale\s*$/i.test(String(v.sourceLine||''))?{...v,sourceLine:'',sourceLineLost:true}:v);
     const tech=Array.isArray(doc.technicalReviewRows)?[...doc.technicalReviewRows]:[];let moved=0;
     if(Array.isArray(doc.labValues)){
       const out=[];
@@ -6518,17 +6521,19 @@ const HealthExtractors = (() => {
     const nz=x=>String(x||'').toLowerCase().replace(/\s+/g,' ').trim();
     const ntexts=texts.map(x=>({n:x.n,t:nz(x.t),lines:String(x.t).split(/\n/).map(nz)}));
     const single=ntexts.length===1?ntexts[0].n:(Number(doc.ocrProcessedPages||doc.pageCount)===1?1:0);
+    const total=Number(doc.ocrProcessedPages||doc.pageCount)||ntexts.length||0;
     for(const v of doc.labValues||[]){
+      if(v&&total)v.pageTotal=total;
       if(!v||Number(v.pageNumber)>0)continue;
       const line=nz(v.sourceLine);
-      if(line&&line.length>=6&&!/^correzione manuale$|inserito manualmente/.test(line)){const hit=ntexts.filter(x=>x.t.includes(line));if(hit.length===1){v.pageNumber=hit[0].n;continue;}if(hit.length>1){v.pageCandidates=hit.slice(0,4).map(x=>x.n);v.pageNumber=hit[0].n;v.pageNumberGuessed=true;continue;}}
+      if(line&&line.length>=6&&!/^correzione manuale$|inserito manualmente/.test(line)){const hit=ntexts.filter(x=>x.t.includes(line));if(hit.length===1){v.pageNumber=hit[0].n;continue;}if(hit.length>1){v.pageCandidates=hit.slice(0,12).map(x=>x.n);v.pageNumber=hit[0].n;v.pageNumberGuessed=true;continue;}}
       const val=Number(v.value);const words=nz(v.parameterName).split(/[^a-zà-ù0-9]+/).filter(w=>w.length>=3&&!/^(?:del|dei|della|delle|totale|medio|media|sangue|siero)$/.test(w));
       if(Number.isFinite(val)&&words.length){
         const forms=new Set([String(val),String(val).replace('.',','),val.toFixed(1),val.toFixed(1).replace('.',','),val.toFixed(2),val.toFixed(2).replace('.',',')]);
         const numRe=/\d+(?:[.,]\d+)?/g;
         const hasWord=l=>words.some(w=>new RegExp(`(?:^|[^a-zà-ù])${w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}`).test(l));
         const hit=ntexts.filter(x=>x.lines.some(l=>hasWord(l)&&(l.match(numRe)||[]).some(n=>forms.has(n))));
-        if(hit.length){v.pageNumber=hit[0].n;v.pageNumberGuessed=true;if(hit.length>1)v.pageCandidates=hit.slice(0,4).map(x=>x.n);continue;}
+        if(hit.length){v.pageNumber=hit[0].n;v.pageNumberGuessed=true;if(hit.length>1)v.pageCandidates=hit.slice(0,12).map(x=>x.n);continue;}
       }
       if(single)v.pageNumber=single;
     }

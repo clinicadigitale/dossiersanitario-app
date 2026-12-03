@@ -6730,4 +6730,5 @@ html,body{background:#eef4f9;color:#173956}
 .deep-read-notice p{margin:6px 0 0}
 .deep-read-phone{color:#7c2d12}
 .deep-read-done{margin:4px 0 12px}
-.review-page{margin:6px 0;font-size:13px;display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.review-page{margin:6px 0;font-size:13px;line-height:1.5}
+.review-page .btn{margin-top:6px}
