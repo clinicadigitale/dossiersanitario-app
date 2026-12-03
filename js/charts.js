@@ -387,10 +387,37 @@ const HealthCharts = (() => {
     return best&&Number.isFinite(best.value)?best.value:null;
   }
 
+  // Numeri scritti in una riga del referto, con le letture possibili (virgola decimale,
+  // punto delle migliaia): "1.600" vale 1,6 oppure 1600.
+  function lineNumbers(line=''){
+    const out=new Set();
+    for(const m of String(line||'').matchAll(/\d+(?:[.,]\d+)*/g)){const t=m[0];
+      out.add(Number(t.replace(',','.')));
+      if(/^\d{1,3}(?:[.,]\d{3})+$/.test(t))out.add(Number(t.replace(/[.,]/g,'')));
+      if(/^\d+,\d+$/.test(t)||/^\d+\.\d+$/.test(t))out.add(Number(t.replace(',','.')));}
+    return [...out].filter(Number.isFinite);
+  }
+  // esami che in 48 ore non possono cambiare piu' di cosi' (rapporto tra i due valori)
+  const STABLE_JUMP={calcium:1.6,custom_calcio_ionizzato:1.6,sodium:1.3,potassium:2,chloride:1.3,hemoglobin:1.8,hematocrit:1.8,rbc:1.8,mcv:1.3,mch:1.3,mchc:1.3,albumin:1.8,protein_total:1.8,creatinine_blood:2.5,urea:3,magnesium:2,phosphorus:2.5,cholesterol_total:1.8,chol_total:1.8,hdl:1.8,ldl:1.8,tsh:3,ft4:2.5};
+  function pointProof(value,line,raw={},v={},d={}){
+    if(raw?.valueRepairedFromUnit||raw?.valueRepairedDecimal||raw?.valueRepairedFromReference||raw?.editedByUser||v?.editedByUser)return {ok:true};
+    const n=Number(value);if(!Number.isFinite(n))return {ok:false,why:'valore non numerico'};
+    if(!String(line||'').trim()){
+      // riga del referto perduta: vale solo se il valore e' stato ritrovato su una pagina del file
+      const pl=String(v.pageLineMatch||raw.pageLineMatch||'');
+      if(Number(v.pageNumber||raw.pageNumber)>0&&(raw.sourceLineLost||v.sourceLineLost)&&pl&&lineNumbers(pl).some(x=>Math.abs(x-n)<=1e-9*Math.max(1,Math.abs(n))))return {ok:true};
+      if(raw.sourceLineLost||v.sourceLineLost)return {ok:false,why:'riga del referto perduta e valore non ritrovato accanto al nome dell\'esame'};
+      return {ok:!d.complexClinicalContainer&&!(raw.sourceLineLost||v.sourceLineLost),why:'riga del referto assente'};
+    }
+    const nums=lineNumbers(line);
+    if(nums.some(x=>Math.abs(x-n)<=1e-9*Math.max(1,Math.abs(n))))return {ok:true};
+    return {ok:false,why:`${n} non compare nella riga`};
+  }
+
   function referenceGuidedRepair(numeric,value={},unitKey='',source='') {
     let n=Number(numeric);if(!Number.isFinite(n))return n;
     const ref=parseReference(value.range?.raw||'');const raw=String(value.rawValue??'').trim();
-    if(/^\d{1,3}\.\d{3}$/.test(raw)&&Number.isFinite(ref?.upper)&&/[>*]/.test(String(source||''))&&n<=ref.upper){const alt=Number(raw.replace('.',''));if(Number.isFinite(alt)&&alt>ref.upper)n=alt;}
+    if(/^[1-9]\d{0,2}\.\d{3}$/.test(raw)&&Number.isFinite(ref?.upper)&&/[>*]/.test(String(source||''))&&n<=ref.upper){const alt=Number(raw.replace('.',''));if(Number.isFinite(alt)&&alt>ref.upper&&alt<=ref.upper*20)n=alt;}
     if(unitKey==='%'&&n>100&&Number.isFinite(ref?.upper)&&ref.upper<=100){const alt=n/10;const lo=Number.isFinite(ref?.lower)?ref.lower:0;if(alt>=Math.max(0,lo*.7)&&alt<=Math.max(100,ref.upper*1.3))n=alt;}
     return n;
   }
@@ -609,7 +636,8 @@ const HealthCharts = (() => {
     const letters=(rawName.match(/[a-zà-ú]/gi)||[]).length;
     if(letters<3||letters/rawName.replace(/\s+/g,'').length<0.6)return {skip:'nome illeggibile'};
     const rawValue=String(v.rawValue??raw.rawValue??'').trim();
-    if(/^[<>≤≥]/.test(rawValue)||censoredResult(v,raw,sourceLine,Number(v.value)))return {skip:'risultato censurato'};
+    // valore sotto o sopra soglia ("< 10"): resta nel grafico come punto vuoto alla soglia
+    const censoredSign=raw?.censored||(/^[<>≤≥]/.test(rawValue)?rawValue[0].replace('≤','<').replace('≥','>'):'')||(censoredResult(v,raw,sourceLine,Number(v.value))?'<':'');
     const value=Number(v.value);if(!Number.isFinite(value))return {skip:'non numerico'};
     const id0=genericIdentity(rawName);if(!id0.key||id0.key.length<2)return {skip:'nome illeggibile'};
     let unit=genericUnit(v,raw);
@@ -625,7 +653,9 @@ const HealthCharts = (() => {
     let status=v.status||raw.status||'';
     if(range&&typeof HealthExtractors.statusFromRange==='function'){try{status=HealthExtractors.statusFromRange(value,range,sourceLine)||status;}catch{}}
     const evidence={...v,value,sourceLine};
-    return {row:{...v,parameterId:GENERIC_PREFIX+id0.key.replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,''),parameterName:id0.name,generic:true,value,range,status,unitKey:unit.key,unit:unit.label,documentId:d.id,clinicalDate:(raw?.sampleDate||v.sampleDate||d.clinicalDate),sampleTime:(raw?.sampleTime||v.sampleTime||''),documentDate:d.clinicalDate,dateUncertain:!!(raw?.sampleDateUncertain||v.sampleDateUncertain),needsReview:!!(raw?.needsReview||v.needsReview),reviewFlags:raw?.reviewFlags||v.reviewFlags||[],reviewKey:raw?.reviewKey||v.reviewKey||'',documentTitle:d.title,facility:d.facility||'',ocrConfidence:v.confidence||0,pageNumber:v.pageNumber||raw.pageNumber||null,sourceLine,_graphSourceQuality:graphSourceQuality(evidence,value),_graphSourceSupported:sourceSupportsResult(evidence,value)}};
+    // percentuale e valore assoluto dello stesso nome sono esami diversi (es. albumina g/dL e albumina % dell'elettroforesi)
+    if(unit.key==='%'&&!/%|percent/.test(id0.key)){id0.key=`${id0.key} pct`;id0.name=`${id0.name} %`;}
+    return {row:{...v,censored:censoredSign||'',parameterId:GENERIC_PREFIX+id0.key.replace(/[^a-z0-9]+/g,'_').replace(/^_+|_+$/g,''),parameterName:id0.name,generic:true,value,range,status,unitKey:unit.key,unit:unit.label,documentId:d.id,clinicalDate:(raw?.sampleDate||v.sampleDate||d.clinicalDate),sampleTime:(raw?.sampleTime||v.sampleTime||''),documentDate:d.clinicalDate,dateUncertain:!!(raw?.sampleDateUncertain||v.sampleDateUncertain),needsReview:!!(raw?.needsReview||v.needsReview),reviewFlags:raw?.reviewFlags||v.reviewFlags||[],reviewKey:raw?.reviewKey||v.reviewKey||'',documentTitle:d.title,facility:d.facility||'',ocrConfidence:v.confidence||0,pageNumber:v.pageNumber||raw.pageNumber||null,sourceLine,_graphSourceQuality:graphSourceQuality(evidence,value),_graphSourceSupported:sourceSupportsResult(evidence,value)}};
   }
 
   function collect(documents=[],options={}) {
@@ -638,14 +668,15 @@ const HealthCharts = (() => {
       const d=typeof HealthExtractors.applyUrineAndBandRules==='function'&&Array.isArray(original?.labValues)?HealthExtractors.applyUrineAndBandRules({...original,labValues:original.labValues.map(v=>({...v})),qualitativeResults:(original.qualitativeResults||[]).map(q=>({...q})),technicalReviewRows:[...(original.technicalReviewRows||[])],tableRows:Array.isArray(original.tableRows)?original.tableRows.map(t=>({...t})):original.tableRows}):original;
       for(const raw of d.labValues||[]){
         if(raw?.graphEligible===false&&knownIds.has(HealthExtractors.canonicalizeLabValue(raw).parameterId)){skip?.({doc:d,raw,reason:'graphEligible false'});continue;}
-        let v=HealthExtractors.canonicalizeLabValue(raw);
+        // identita' gia' decisa dalle regole di lettura (unita', riferimento, materiale): non si ricalcola
+        let v=raw?.identityReason?{...raw}:HealthExtractors.canonicalizeLabValue(raw);
         if(CHART_VIRTUAL_PARAMS[raw?.parameterId]&&/^urine_/.test(raw.parameterId))v={...v,parameterId:raw.parameterId,parameterName:CHART_VIRTUAL_PARAMS[raw.parameterId].name,sample:'Urine'};
         // "Sangue" in mg/dL e' l'emoglobina nelle urine (striscia reattiva).
         if(/^custom/.test(String(v.parameterId||''))&&/^sangue$/.test((HealthExtractors.normalizeText||String)(String(raw.parameterName||'')).trim())&&/mg\s*\/\s*dl/i.test(`${raw.unit||''} ${raw.sourceLine||''}`))v={...v,parameterId:'urine_hemoglobin',parameterName:'Emoglobina urinaria',sample:'Urine'};
         // "Glicosuria" e' il glucosio nelle urine.
         if(/^custom/.test(String(v.parameterId||''))&&/^glicosuria\b/.test((HealthExtractors.normalizeText||String)(String(raw.parameterName||'')).trim()))v={...v,parameterId:'urine_glucose',parameterName:'Glucosio urinario',sample:'Urine'};
         // "Colesterolo" da solo e' il colesterolo totale.
-        if(/^custom/.test(String(v.parameterId||''))&&/^colesterolo(?:\s+totale)?$/.test((HealthExtractors.normalizeText||String)(String(raw.parameterName||'')).trim()))v=HealthExtractors.canonicalizeLabValue({...raw,parameterId:'chol_total',parameterName:'Colesterolo totale'});
+        if(/^custom/.test(String(v.parameterId||''))&&!/\b(?:ldl|hdl)\b/i.test(String(raw.sourceLine||''))&&/^colesterolo(?:\s+totale)?$/.test((HealthExtractors.normalizeText||String)(String(raw.parameterName||'')).trim()))v=HealthExtractors.canonicalizeLabValue({...raw,parameterId:'chol_total',parameterName:'Colesterolo totale'});
         if(!Number.isFinite(Number(v.value))){skip?.({doc:d,raw,reason:'valore non numerico'});continue;}
         if(!plausibleParameterLabel(v,raw)){
           if(!knownIds.has(v.parameterId)&&!CHART_VIRTUAL_PARAMS[v.parameterId]){const g=genericRow(v,raw,d,String(v.sourceLine||raw.sourceLine||''));if(g.row){const key=[d.id,g.row.parameterId,g.row.unitKey,Number(g.row.value).toFixed(8),d.clinicalDate||'',g.row.pageNumber||''].join('|');if(!seen.has(key)){seen.add(key);rows.push(g.row);}continue;}}
@@ -667,13 +698,26 @@ const HealthCharts = (() => {
         if(!unitInfo?.key){skip?.({doc:d,raw,reason:'unita non accettata'});continue;}
         const sourcedValue=measuredValueFromSource(sourceLine,unitInfo.key);
         if(Number.isFinite(sourcedValue))recoveredValue=sourcedValue;
-        else if(censoredResult(v,raw,sourceLine,recoveredValue)){skip?.({doc:d,raw,reason:'risultato censurato'});continue;}
+        const censoredSign=raw?.censored||(censoredResult(v,raw,sourceLine,recoveredValue)?(/>/.test(String(raw?.rawValue||''))?'>':'<'):'');
         recoveredValue=referenceGuidedRepair(recoveredValue,v,unitInfo.key,sourceLine);
         // valore gia' corretto dalle regole di lettura (unita', virgola, riferimento): vale quello
         if(raw?.valueRepairedFromUnit||raw?.valueRepairedDecimal||raw?.valueRepairedFromReference)recoveredValue=Number(raw.value);
         // peso specifico scritto 1020 invece di 1,020
         if(v.parameterId==='urine_specific_gravity'&&recoveredValue>100&&recoveredValue<1100)recoveredValue=recoveredValue/1000;
         if(unitInfo.key==='%'&&(recoveredValue<0||recoveredValue>100)){skip?.({doc:d,raw,reason:'percentuale fuori 0-100'});continue;}
+        // controllo finale: il punto deve essere un numero scritto nella riga del referto
+        // (o un valore corretto e segnalato dalle regole di lettura)
+        const proof=pointProof(recoveredValue,sourceLine,raw,v,d);
+        if(!proof.ok){skip?.({doc:d,raw,reason:'punto non presente nel referto: '+proof.why});continue;}
+        // esame non riconosciuto con certezza (unita' di un altro esame): resta nella scheda, non nel grafico
+        if(raw?.identityMismatch){skip?.({doc:d,raw,reason:'identita incerta'});continue;}
+        if(raw?.outOfScale){skip?.({doc:d,raw,reason:'valore impossibile per l esame'});continue;}
+        if(d.complexClinicalContainer===true){
+          // cartella clinica: senza data del prelievo il valore non entra nel grafico
+          if(!raw?.sampleDate){skip?.({doc:d,raw,reason:'cartella: data del prelievo non trovata'});continue;}
+          // testo libero (anamnesi, diario, parametri vitali): niente unita' ne' riferimento sulla riga
+          if(sourceLine&&!/[a-zµ%]\s*\/\s*[a-zµ]|%|\bfl\b|\bpg\b|\d\s*[-–÷]\s*\d|fino\s*a|[<>≤≥]\s*\d/i.test(sourceLine)){skip?.({doc:d,raw,reason:'cartella: valore preso da testo libero'});continue;}
+        }
         if(!plausibleCountValue(v.parameterId,recoveredValue)){skip?.({doc:d,raw,reason:'valore non plausibile'});continue;}
         const sourceEvidence={...v,value:recoveredValue,sourceLine,rawValue:Number.isFinite(duplicated)?String(duplicated):(v.rawValue??raw.rawValue)};
         const sourceSupported=sourceSupportsResult(sourceEvidence,recoveredValue);
@@ -692,15 +736,35 @@ const HealthCharts = (() => {
         const sourceUnit=unitInfo.key;
         const convertedRange=CHART_VIRTUAL_PARAMS[v.parameterId]?(v.range||raw.range||null):convertReferenceRange(v.parameterId,v.range||raw.range||null,sourceUnit,converted.unitKey,converted.unit);
         let status=v.status||raw.status||'';
-        if(typeof HealthExtractors.statusFromRange==='function'&&convertedRange&&Number.isFinite(Number(converted.value))){
+        if(raw?.statusFinal&&converted.unitKey===sourceUnit)status=raw.status;
+        else if(typeof HealthExtractors.statusFromRange==='function'&&convertedRange&&Number.isFinite(Number(converted.value))){
           try{status=HealthExtractors.statusFromRange(Number(converted.value),convertedRange,sourceLine)||status;}catch{}
         }
-        const row={...v,value:converted.value,range:convertedRange,status,unitKey:converted.unitKey,unit:converted.unit,documentId:d.id,clinicalDate:(raw?.sampleDate||v.sampleDate||d.clinicalDate),sampleTime:(raw?.sampleTime||v.sampleTime||''),documentDate:d.clinicalDate,dateUncertain:!!(raw?.sampleDateUncertain||v.sampleDateUncertain),needsReview:!!(raw?.needsReview||v.needsReview),reviewFlags:raw?.reviewFlags||v.reviewFlags||[],reviewKey:raw?.reviewKey||v.reviewKey||'',documentTitle:d.title,facility:d.facility||'',ocrConfidence:v.confidence||0,pageNumber:v.pageNumber||raw.pageNumber||null,sourceLine};
+        const row={...v,censored:censoredSign||'',value:converted.value,range:convertedRange,status,unitKey:converted.unitKey,unit:converted.unit,documentId:d.id,clinicalDate:(raw?.sampleDate||v.sampleDate||d.clinicalDate),sampleTime:(raw?.sampleTime||v.sampleTime||''),documentDate:d.clinicalDate,dateUncertain:!!(raw?.sampleDateUncertain||v.sampleDateUncertain),needsReview:!!(raw?.needsReview||v.needsReview),reviewFlags:raw?.reviewFlags||v.reviewFlags||[],reviewKey:raw?.reviewKey||v.reviewKey||'',documentTitle:d.title,facility:d.facility||'',ocrConfidence:v.confidence||0,pageNumber:v.pageNumber||raw.pageNumber||null,sourceLine};
         row._graphSourceQuality=sourceQuality;
         row._graphSourceSupported=sourceSupported;
         rows.push(row);
       }
     }
+    // lo stesso risultato da due file uguali o da pagine ripetute conta una volta sola
+    {const seenPoint=new Map();for(let i=rows.length-1;i>=0;i--){}const keep=[];
+      const seenDay=new Map();
+      for(const r of rows){const k=[r.parameterId,r.unitKey,Number(r.value).toFixed(6),r.clinicalDate||'',r.sampleTime||''].join('|');const prev=seenPoint.get(k);
+        // tra documenti diversi l'orario non conta (copia dello stesso verbale con orari letti in modo diverso)
+        const kd=[r.parameterId,r.unitKey,Number(r.value).toFixed(6),r.clinicalDate||''].join('|');const prevDay=seenDay.get(kd);
+        if(!prev&&prevDay&&prevDay.documentId!==r.documentId){prevDay.otherSources=[...(prevDay.otherSources||[]),r.documentId];skip?.({docId:r.documentId,row:r,reason:'doppione tra documenti'});continue;}
+        if(!prevDay)seenDay.set(kd,r);
+        if(prev&&prev.documentId!==r.documentId){prev.otherSources=[...(prev.otherSources||[]),r.documentId];skip?.({docId:r.documentId,row:r,reason:'doppione tra documenti'});continue;}
+        if(prev&&prev.documentId===r.documentId&&r.sampleTime){skip?.({docId:r.documentId,row:r,reason:'doppione nella cartella'});continue;}
+        if(!prev)seenPoint.set(k,r);keep.push(r);}
+      rows.length=0;rows.push(...keep);}
+    // salto impossibile: stesso esame, meno di 48 ore, valore piu' che doppio o meno della meta'
+    {const by=new Map();for(const r of rows){if(r.censored)continue;const k=`${r.parameterId}|${r.unitKey}`;if(!by.has(k))by.set(k,[]);by.get(k).push(r);}
+      for(const list of by.values()){list.sort((a,b)=>pointTime(a)-pointTime(b));
+        for(let i=1;i<list.length;i++){const a=list[i-1],b=list[i];const va=Number(a.value),vb=Number(b.value);if(!(va>0&&vb>0))continue;
+          const dt=pointTime(b)-pointTime(a);if(!(dt>=0&&dt<48*3600e3))continue;const ratio=Math.max(va,vb)/Math.min(va,vb);
+          const lim=STABLE_JUMP[String(a.parameterId).replace(/^lab_/,'')];if(!lim)continue;
+          if(ratio>lim){for(const r of [a,b]){r.needsReview=true;r.jumpWarning=`valore ${ratio>=3?'molto ':''}diverso da un altro dello stesso esame a meno di 48 ore`;}}}}}
     if(skip){const kept=new Set(filterWeakOutliers(suppressWeakDuplicateRows(rows)));for(const r of rows)if(!kept.has(r))skip({docId:r.documentId,row:r,reason:'filtro anomalie/doppioni'});}
     return unifyParameters(filterWeakOutliers(suppressWeakDuplicateRows(rows)).map(r=>{const x={...r};delete x._graphSourceQuality;delete x._graphSourceSupported;return x;}));
   }
@@ -859,7 +923,7 @@ const HealthCharts = (() => {
     const clipId=`chartclip${++clipSeq}`;
     const clip=`<clipPath id="${clipId}"><rect x="${pad.l-6}" y="${pad.t-6}" width="${width-pad.l-pad.r+12}" height="${height-pad.t-pad.b+12}"/></clipPath>`;
     const line=valid.length>1?`<polyline points="${points}" class="chart-line" clip-path="url(#${clipId})"/>`:'';
-    const circles=valid.map((d,i)=>{const details=[`${dateLabel(d.clinicalDate)}: ${fmt(d.value)} ${d.unit||''}`,d.range?.raw?`Riferimento: ${d.range.raw}`:'',d.status?`Stato: ${d.status}`:'',d.documentTitle?`Referto: ${d.documentTitle}`:'',d.pageNumber?`Pagina: ${d.pageNumber}`:'',d.sampleTime?`Ora prelievo: ${d.sampleTime}`:'',d.needsReview?`Da verificare: ${(d.reviewFlags||[]).map(f=>f.text).join('; ')}`:''].filter(Boolean).join(' · ');if(view&&(dates[i]<plotMinX||dates[i]>plotMaxX))return '';return `<g class="chart-point${d.needsReview?' chart-point-review':''}" role="button" tabindex="0" data-doc-id="${esc(d.documentId)}" data-source-page="${esc(d.pageNumber||'')}" data-gkey="${esc(d._gkey||'')}" data-t="${dates[i]}" aria-label="${esc(details)}"><circle cx="${x(dates[i])}" cy="${y(vals[i])}" r="4"/><title>${esc(details)}</title></g>`;}).join('');
+    const circles=valid.map((d,i)=>{const details=[`${dateLabel(d.clinicalDate)}: ${d.censored?d.censored+' ':''}${fmt(d.value)} ${d.unit||''}`,d.censored?(d.censored==='<'?'Sotto la soglia misurabile':'Sopra la soglia misurabile'):'',d.range?.raw?`Riferimento: ${d.range.raw}`:'',d.status?`Stato: ${d.status}`:'',d.documentTitle?`Referto: ${d.documentTitle}`:'',d.pageNumber?`Pagina: ${d.pageNumber}`:'',d.sampleTime?`Ora prelievo: ${d.sampleTime}`:'',d.needsReview?`Da verificare: ${[...(d.reviewFlags||[]).map(f=>f.text),d.jumpWarning||''].filter(Boolean).join('; ')}`:''].filter(Boolean).join(' · ');if(view&&(dates[i]<plotMinX||dates[i]>plotMaxX))return '';return `<g class="chart-point${d.needsReview?' chart-point-review':''}${d.censored?' chart-point-censored':''}" role="button" tabindex="0" data-doc-id="${esc(d.documentId)}" data-source-page="${esc(d.pageNumber||'')}" data-gkey="${esc(d._gkey||'')}" data-t="${dates[i]}" aria-label="${esc(details)}"><circle cx="${x(dates[i])}" cy="${y(vals[i])}" r="4"/><title>${esc(details)}</title></g>`;}).join('');
     const {ticks,mode}=timeAxis;
     const labels=ticks.map((t,i)=>`<g class="chart-x-tick tick-mod-${i%4}${i===ticks.length-1?' chart-x-tick-last':''}"><line x1="${x(t)}" y1="${height-pad.b}" x2="${x(t)}" y2="${height-pad.b+6}" class="chart-axis"/><text transform="translate(${x(t)-2} ${height-pad.b+18}) rotate(-40)" text-anchor="end" class="chart-axis-label chart-date-label">${esc(tickLabel(t,mode))}</text></g>`).join('');
     let refLines='';
@@ -920,6 +984,46 @@ const HealthCharts = (() => {
     return {reset(){view=null;render();},zoomIn(){zoomAt(0.5);},zoomOut(){zoomAt(2);},get view(){return view;}};
   }
 
+  // Esami con risultato a parole: raccolta per esame e grafico a corsie
+  // (Positivo / Presente in alto, Negativo / Assente in basso, altri risultati in mezzo).
+  function collectQualitative(documents=[]){
+    const groups=new Map();const seenQ=new Map();
+    for(const original of documents){
+      if(!original||original.deletedAt)continue;
+      if(!isEligibleDocument(original)&&original.complexClinicalContainer!==true)continue;
+      const d=typeof HealthExtractors.applyUrineAndBandRules==='function'?HealthExtractors.applyUrineAndBandRules({...original,labValues:(original.labValues||[]).map(v=>({...v})),qualitativeResults:original.qualitativeResults.map(q=>({...q})),technicalReviewRows:[...(original.technicalReviewRows||[])]}):original;
+      for(const q of d.qualitativeResults||[]){
+        const name0=String(q.test||'').trim();const date=q.sampleDate||d.clinicalDate;if(!name0||!date||!q.result||q.preAnalytic)continue;
+        // note, commenti e codici non sono esami
+        if(/^(?:note?|commenti?|osservazioni|cmr|metodo|interpretazione|non conformit)/i.test(name0))continue;
+        // lo stesso risultato da due file uguali o da copie della stessa pagina conta una volta sola
+        {const kq=`${name0.toLowerCase()}|${date}|${String(q.result).toLowerCase()}`;const pd=seenQ.get(kq);if(pd&&pd!==d.id)continue;seenQ.set(kq,d.id);}
+        if(d.complexClinicalContainer===true&&!q.sampleDate)continue;
+        // il numero del campione e' una serie dello stesso esame, non un esame diverso
+        const camp=name0.match(/^(.*?)[\s,.(-]*campione\s*(\d+)\)?\s*$/i);const name=camp?camp[1].trim():name0;
+        const id='qual:'+name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
+        if(!groups.has(id))groups.set(id,{id,name,rows:[],qualitative:true});
+        groups.get(id).rows.push({parameterId:id,parameterName:name,sampleLabel:camp?`campione ${camp[2]}`:'',documentId:d.id,documentTitle:d.title||d.originalName||'',clinicalDate:date,sampleTime:q.sampleTime||'',result:String(q.result),reference:q.reference||'',status:q.status||'',family:q.resultFamily||'altro',pageNumber:q.pageNumber||0,pageTotal:Number(d.ocrProcessedPages||d.pageCount)||(Array.isArray(d.ocrPageData)?d.ocrPageData.length:0)||0,sourceLine:q.sourceLine||''});
+      }
+    }
+    return [...groups.values()].map(g=>({...g,count:g.rows.length,datedCount:g.rows.length})).sort((a,b)=>a.name.localeCompare(b.name,'it'));
+  }
+  function qualitativeSvg(rows=[],opts={}){
+    const valid=rows.filter(r=>r.clinicalDate).map(r=>({r,t:pointTime(r)})).sort((a,b)=>a.t-b.t);
+    if(!valid.length)return '<div class="notice">Non ci sono risultati datati per questo esame.</div>';
+    const hasOther=valid.some(x=>x.r.family!=='neg'&&x.r.family!=='pos');
+    const lanes=[{k:'pos',label:'Positivo / Presente'},...(hasOther?[{k:'altro',label:'Altro risultato'}]:[]),{k:'neg',label:'Negativo / Assente'}];
+    const width=560,laneH=54,pad={l:128,r:16,t:14,b:40},height=pad.t+pad.b+laneH*lanes.length;
+    let x0=valid[0].t,x1=valid[valid.length-1].t;if(x0===x1){x0-=86400000*30;x1+=86400000*30;}else{const m=(x1-x0)*0.04;x0-=m;x1+=m;}
+    const x=t=>pad.l+(t-x0)/(x1-x0)*(width-pad.l-pad.r);const laneY=k=>pad.t+laneH*lanes.findIndex(l=>l.k===(k==='neg'||k==='pos'?k:'altro'))+laneH/2;
+    const ticks=tickDates(x0,x1,8);
+    let grid=lanes.map(l=>`<line x1="${pad.l}" x2="${width-pad.r}" y1="${laneY(l.k)}" y2="${laneY(l.k)}" class="chart-grid"/><text x="${pad.l-10}" y="${laneY(l.k)+4}" text-anchor="end" class="chart-axis-label qual-lane-${l.k}">${esc(l.label)}</text>`).join('');
+    grid+=ticks.ticks.filter(t=>t>=x0&&t<=x1).map(t=>`<text x="${x(t)}" y="${height-pad.b+22}" text-anchor="middle" class="chart-axis-label">${esc(tickLabel(t,ticks.mode))}</text>`).join('');
+    const line=valid.length>1?`<polyline class="chart-line qual-line" points="${valid.map(v=>`${x(v.t)},${laneY(v.r.family)}`).join(' ')}"/>`:'';
+    const pts=valid.map(v=>{const r=v.r;const tip=`${dateLabel(r.clinicalDate)}${r.sampleTime?' '+r.sampleTime:''}: ${r.result}${r.reference?` (riferimento ${r.reference})`:''}${r.status?` · ${r.status}`:''}`;return `<g class="chart-point qual-point qual-${esc(r.family)}" role="button" tabindex="0" data-gkey="${esc(r._gkey||'')}" data-doc-id="${esc(r.documentId)}" aria-label="${esc(tip)}"><circle cx="${x(v.t)}" cy="${laneY(r.family)}" r="6"/><title>${esc(tip)}</title></g>`;}).join('');
+    return `<div class="chart-visual"><svg class="health-chart qual-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(opts.title||'Andamento del risultato')}">${grid}${line}${pts}</svg></div>`;
+  }
+
   function timelineSvg(seriesList=[],opts={}) {
     const compact=Boolean(opts.compact);const size=chartSize(compact),width=size.width,height=size.height;
     const normalized=(seriesList||[]).map((s,index)=>({
@@ -946,5 +1050,5 @@ const HealthCharts = (() => {
     return `<div class="chart-visual"><svg class="health-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(opts.ariaLabel||'Grafico andamento temporale')}">${grid}${refLines}<line x1="${pad.l}" y1="${height-pad.b}" x2="${width-pad.r}" y2="${height-pad.b}" class="chart-axis"/>${drawn}${labels}<text x="${width/2}" y="${height-12}" text-anchor="middle" class="chart-axis-title">Data</text><text transform="translate(${axisGeometry.titleX} ${height/2}) rotate(-90)" text-anchor="middle" class="chart-axis-title chart-y-axis-title">${esc(opts.axisLabel||opts.unit||'Valore')}</text></svg></div><div class="monitor-chart-legend">${seriesLegend}${referenceLegend}</div>`;
   }
 
-  return {collect,groupParameters,seriesFor,svg,attachZoom,pointTime,timelineSvg,dateLabel,fmt,parseReference,referenceForSeries,plausibleParameterLabel,timeTicks:tickDates,timeTickLabel:tickLabel};
+  return {collect,groupParameters,seriesFor,svg,attachZoom,pointTime,collectQualitative,qualitativeSvg,timelineSvg,dateLabel,fmt,parseReference,referenceForSeries,plausibleParameterLabel,timeTicks:tickDates,timeTickLabel:tickLabel};
 })();

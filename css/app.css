@@ -6732,3 +6732,16 @@ html,body{background:#eef4f9;color:#173956}
 .deep-read-done{margin:4px 0 12px}
 .review-page{margin:6px 0;font-size:13px;line-height:1.5}
 .review-page .btn{margin-top:6px}
+/* Grafico degli esami con risultato a parole */
+.qual-chart .qual-point.qual-neg circle{fill:#16a34a;stroke:#fff;stroke-width:2}
+.qual-chart .qual-point.qual-pos circle{fill:#dc2626;stroke:#fff;stroke-width:2}
+.qual-chart .qual-point.qual-altro circle{fill:#64748b;stroke:#fff;stroke-width:2}
+.qual-chart .qual-line{stroke:#94a3b8;stroke-dasharray:4 4;fill:none}
+.qual-chart .qual-lane-pos{fill:#b91c1c}
+.qual-chart .qual-lane-neg{fill:#15803d}
+.qual-shell{min-height:0 !important;height:auto !important}
+.qual-shell .health-chart{height:auto}
+.qual-chart .chart-axis-label{font-size:11px}
+
+/* valore sotto o sopra la soglia misurabile: punto vuoto */
+.chart-point.chart-point-censored circle{fill:var(--surface,#fff)!important;stroke-width:2px;stroke-dasharray:2 1.5}

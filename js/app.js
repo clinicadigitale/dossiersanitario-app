@@ -3481,17 +3481,18 @@ const App = (() => {
   function renderGraphs() {
     const rows=HealthCharts.collect(state.documents);
     const params=orderGraphParameters(HealthCharts.groupParameters(rows));
+    const qualParams=HealthCharts.collectQualitative?HealthCharts.collectQualitative(state.documents):[];
     const rememberedParameterId=String(state.graphParameterId||'');
     const rememberedUnitKey=String(state.graphUnitKey||'');
     const rememberedRowKey=String(state.graphSelectedRowKey||'');
     $('#viewContainer').innerHTML=`<section class="card clinical-graphs-shell">
       <div class="clinical-graphs-toolbar">
-        <div class="form-group"><label>Parametro clinico</label><select id="graphParameter" class="form-control"><option value="">Scegli il parametro desiderato</option>${params.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} · ${p.datedCount} rilevazioni</option>`).join('')}</select></div>
+        <div class="form-group"><label>Parametro clinico</label><select id="graphParameter" class="form-control"><option value="">Scegli il parametro desiderato</option>${qualParams.length?'<optgroup label="Esami con valore numerico">':''}${params.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} · ${p.datedCount} rilevazioni</option>`).join('')}${qualParams.length?`</optgroup><optgroup label="Esami con risultato a parole">${qualParams.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} · ${p.count} risultat${p.count===1?'o':'i'}</option>`).join('')}</optgroup>`:''}</select></div>
         <div class="form-group hidden" id="graphUnitGroup"><label>Unità</label><select id="graphUnit" class="form-control"></select></div>
       </div>
       <div id="graphOutput" class="clinical-graphs-empty"><div class="modern-empty-state">${uiIconSvg('trend')}<h3>Scegli il parametro desiderato</h3><p>Il grafico e tutte le rilevazioni correlate compariranno qui.</p></div></div>
     </section>`;
-    if(!params.length){$('#graphOutput').innerHTML='<div class="notice warning">Nessuna serie clinica valida disponibile.</div>';return;}
+    if(!params.length&&!qualParams.length){$('#graphOutput').innerHTML='<div class="notice warning">Nessuna serie clinica valida disponibile.</div>';return;}
 
     const rowKey=(r,i)=>`${r.documentId||'doc'}-${r.clinicalDate||'date'}-${i}`;
     const statusClass=status=>HealthReport.statusClass?.(status)||'non-definito';
@@ -3507,6 +3508,8 @@ const App = (() => {
       const pid=$('#graphParameter')?.value||'';
       if(!pid){state.graphParameterId='';state.graphUnitKey='';$('#graphUnitGroup')?.classList.add('hidden');$('#graphOutput').innerHTML=`<div class="modern-empty-state">${uiIconSvg('trend')}<h3>Scegli il parametro desiderato</h3><p>Il grafico e tutte le rilevazioni correlate compariranno qui.</p></div>`;return;}
       state.graphParameterId=pid;
+      const qp=qualParams.find(x=>x.id===pid);
+      if(qp){renderQualitativeGraph(qp);return;}
       const p=params.find(x=>x.id===pid);
       const unitSelect=$('#graphUnit');
       const units=p?.units||[];
@@ -3542,9 +3545,33 @@ const App = (() => {
       }));
       bindViewActions($('#graphOutput'));
     };
+    // esame con risultato a parole: corsie Positivo / Negativo e elenco dei referti
+    function renderQualitativeGraph(qp){
+      $('#graphUnitGroup')?.classList.add('hidden');state.graphUnitKey='';
+      const series=[...qp.rows].sort((a,b)=>(a.clinicalDate||'').localeCompare(b.clinicalDate||''));
+      const keyedSeries=series.map((r,i)=>({r:{...r,_gkey:rowKey(r,i)},key:rowKey(r,i)}));
+      const selectedPair=keyedSeries.find(x=>x.key===String(state.graphSelectedRowKey||''))||null;if(!selectedPair)state.graphSelectedRowKey='';
+      const changes=series.filter((r,i)=>i>0&&r.family!==series[i-1].family).length;
+      const list=keyedSeries.map(({r,key})=>`<button type="button" class="clinical-related-row ${selectedPair?.key===key?'selected':''}" data-graph-row="${esc(key)}"><span>${formatDate(r.clinicalDate)}${r.sampleTime?` <small>${esc(r.sampleTime)}</small>`:''}</span><strong>${esc(r.result)}${Number(r.pageNumber)>0?`<small class="graph-converted">pag. ${esc(r.pageNumber)}${Number(r.pageTotal)>1?` di ${esc(r.pageTotal)}`:''} del PDF</small>`:''}</strong><span>${esc(r.reference||'Non indicato')}</span><span class="badge ${esc(statusClass(r.status))}">${esc(r.status||'Non definito')}</span><b>›</b></button>`).join('');
+      $('#graphOutput').innerHTML=`<div class="clinical-graph-layout">
+        <div class="clinical-graph-main">
+          <section class="clinical-graph-card"><div class="clinical-graph-card-head"><div><span class="clinical-graph-icon">${uiIconSvg('trend')}</span><div><h3>${esc(qp.name)}</h3><p>${series.length} risultat${series.length===1?'o':'i'} a parole${changes?` · il risultato è cambiato ${changes} volt${changes===1?'a':'e'}`:' · sempre lo stesso risultato'}</p></div></div></div><div class="chart-shell clinical-chart-compact qual-shell" id="clinicalQualChart">${HealthCharts.qualitativeSvg(keyedSeries.map(x=>x.r),{title:qp.name})}</div></section>
+          <div id="clinicalGraphDetail">${detailHtml(selectedPair?.r||null)}</div>
+        </div>
+        <aside class="clinical-related-panel"><div class="clinical-related-head"><div><h3>Esami correlati</h3><p>Tutti i referti con questo esame.</p></div><span class="badge">${series.length}</span></div><div class="clinical-related-columns"><span>Data referto</span><span>Risultato</span><span>Riferimento</span><span>Stato</span><span></span></div><div class="clinical-related-list">${list||'<div class="notice">Nessun risultato disponibile.</div>'}</div></aside>
+      </div>`;
+      const map=new Map(keyedSeries.map(x=>[x.key,x.r]));
+      $$('[data-graph-row]',$('#graphOutput')).forEach(btn=>btn.addEventListener('click',()=>{
+        $$('[data-graph-row]',$('#graphOutput')).forEach(x=>x.classList.toggle('selected',x===btn));
+        state.graphSelectedRowKey=btn.dataset.graphRow;$('#clinicalGraphDetail').innerHTML=detailHtml(map.get(btn.dataset.graphRow));bindViewActions($('#clinicalGraphDetail'));
+      }));
+      $('#clinicalQualChart')?.addEventListener('click',e=>{const p=e.target.closest('.chart-point');if(!p)return;const btn=[...$$('[data-graph-row]',$('#graphOutput'))].find(b=>b.dataset.graphRow===p.dataset.gkey);if(btn){btn.click();btn.scrollIntoView({block:'nearest',behavior:'smooth'});}});
+      bindViewActions($('#graphOutput'));
+    }
     $('#graphParameter').addEventListener('change',()=>{state.graphSelectedRowKey='';const p=params.find(x=>x.id===$('#graphParameter').value);const units=p?.units||[];const unitSelect=$('#graphUnit');unitSelect.innerHTML=units.map(u=>`<option value="${esc(u.key)}">${esc(u.label)} · ${u.count}</option>`).join('');unitSelect.dataset.ready='1';refresh();});
     $('#graphUnit').addEventListener('change',()=>{state.graphSelectedRowKey='';refresh();});
-    if(rememberedParameterId&&params.some(p=>p.id===rememberedParameterId)){
+    if(rememberedParameterId&&qualParams.some(p=>p.id===rememberedParameterId)){$('#graphParameter').value=rememberedParameterId;state.graphSelectedRowKey=rememberedRowKey;refresh();}
+    else if(rememberedParameterId&&params.some(p=>p.id===rememberedParameterId)){
       $('#graphParameter').value=rememberedParameterId;
       const p=params.find(x=>x.id===rememberedParameterId);const units=p?.units||[];const unitSelect=$('#graphUnit');
       unitSelect.innerHTML=units.map(u=>`<option value="${esc(u.key)}">${esc(u.label)} · ${u.count}</option>`).join('');unitSelect.dataset.ready='1';

@@ -131,12 +131,16 @@ const HealthExtractors = (() => {
     const raw=String(text); const out=[]; const excluded=new Set((excludedDates||[]).filter(Boolean));
     const patterns=[
       /\b(0?[1-9]|[12]\d|3[01])[\/\.\-](0?[1-9]|1[0-2])[\/\.\-]((?:19|20)\d{2})\b/g,
-      /\b((?:19|20)\d{2})[\/\.\-](0?[1-9]|1[0-2])[\/\.\-](0?[1-9]|[12]\d|3[01])\b/g
+      /\b((?:19|20)\d{2})[\/\.\-](0?[1-9]|1[0-2])[\/\.\-](0?[1-9]|[12]\d|3[01])\b/g,
+      // anno a due cifre ("Data accettazione: 05/08/26"): solo se preceduto da un'etichetta di data clinica
+      /\b(0?[1-9]|[12]\d|3[01])\/(0?[1-9]|1[0-2])\/(\d{2})\b(?![\/\.\-]?\d)/g
     ];
     for (let pi=0; pi<patterns.length; pi++) {
       const re=patterns[pi]; let m;
       while ((m=re.exec(raw))) {
-        const iso=pi===0 ? isoDate(m[1],m[2],m[3]) : isoDate(m[3],m[2],m[1]);
+        if (pi===2 && !/(?:accettazione|prelievo|presa\s+in\s+carico|richiesta|esecuzione|data\s+esame|data\s+referto|del)\s*[:.\-]?\s*$/i.test(raw.slice(Math.max(0,m.index-40),m.index))) continue;
+        const yy2=pi===2?(Number(m[3])<=(new Date().getFullYear()%100)+1?2000+Number(m[3]):1900+Number(m[3])):0;
+        const iso=pi===0 ? isoDate(m[1],m[2],m[3]) : pi===2 ? isoDate(m[1],m[2],yy2) : isoDate(m[3],m[2],m[1]);
         if (!iso) continue;
         const before=raw.slice(Math.max(0,m.index-110),m.index); const after=raw.slice(m.index+m[0].length,m.index+m[0].length+110);
         const context=normalizeText(`${before} ${after}`);
@@ -6340,15 +6344,187 @@ const HealthExtractors = (() => {
     if(Array.isArray(doc.tableRows)&&Array.isArray(doc.labValues)){
       doc.tableRows=doc.tableRows.filter(t=>!bandRow({parameterName:t.test})).map(t=>{if(t.kind!=='numeric')return t;const m=doc.labValues.find(v=>v.urineRelabel&&String(v.sourceLine||'')===String(t.sourceLine||'')&&Number(v.value)===Number(t.value));return m?{...t,test:m.parameterName,labSection:m.labSection}:t;});
     }
+    try{identityPass(doc);}catch(_){}
+    try{stripToQualitative(doc);}catch(_){}
     try{repairReferences(doc);}catch(_){}
-    try{assignSampleDates(doc);}catch(_){}
+    try{censoredAndFinalStatus(doc);}catch(_){}
+    try{normalizeQualitative(doc);}catch(_){}
     try{assignPageNumbers(doc);}catch(_){}
+    try{assignSampleDates(doc);}catch(_){}
     try{markReadingConflicts(doc);}catch(_){}
     try{crossChecks(doc);}catch(_){}
     try{applyReviews(doc);}catch(_){}
     doc.urineRelabelVersion=VERSION;
     return doc;
   }
+  // ===== Identita' degli esami: unita', grandezza del riferimento e materiale =====
+  // Ogni esame ha le sue famiglie di unita'. Una riga con un'unita' di un'altra famiglia
+  // appartiene a un altro esame (se si riconosce quale) oppure non si assegna.
+  function unitDim(u=''){
+    const t=String(u||'').toLowerCase().replace(/\s+/g,'').replace(/[‘'’`]/g,'');
+    if(!t||t==='unita_non_rilevata')return '';
+    if(t==='%')return '%';
+    if(/^(?:x)?10[\^.e*%°]*\d{1,2}\/|^10\^?\d{1,2}\/|x10\.e\d/.test(t)||/^10[369]\//.test(t)||/^%\d\//.test(t))return 'count';
+    if(/^(?:cellule|cell|ery|leu|eri)?\/(?:µ|u|\?|a|p|h|1)?[il]$|^\/mm3$|^\/mm³$|\/campo/.test(t))return 'countplain';
+    if(/mmol\/mol|mmoli\/mole/.test(t))return 'mmolmol';
+    if(/^(?:m|µ|u|micro)\S{0,2}ui?\/m?l$|^miu\/l$|^mui\/l$|^µui\/ml$|^uui\/ml$/.test(t)&&!/^u(?:i)?\/l$/.test(t))return 'horm';
+    if(/^(?:u|ui|iu)\/l$|^ul$/.test(t))return 'enz';
+    if(/meq|meg|mol|mmo/.test(t))return 'molar';
+    if(t==='fl')return 'fl';if(t==='pg')return 'pg';
+    if(/mg\/g|mg\/mmol/.test(t))return 'ratio';
+    if(/g\/(?:d|m)?[li1]|gid[li1]|g\/24h|g\/i$/.test(t))return 'mass';
+    return '?';
+  }
+  // unita' riletta dalla riga del referto, con gli errori tipici dell'OCR
+  function unitTokenNorm(tok=''){
+    const t=String(tok||'').replace(/[‘'’`£¢]/g,'').trim();
+    let m=t.match(/^\*?(?:x\s*)?10[\D4]{0,3}?(12|[369])\s*\/\s*(\S*)$/i);
+    if(m){const den=m[2].replace(/[^a-z?µ]/gi,'');return `10^${m[1]}/${den.length>=2?'µL':'L'}`;}
+    if(/^m{1,2}\s*e\s*[qgd]+\s*\/?\s*[li1]\.?,?$/i.test(t))return 'mEq/L';
+    if(/^m+\s*[oa0]?\s*[lIi1]+\s*[\/,]?\s*[lLi1]\.?,?$|^mmol\S{0,3}$|^m[mr]+o[le]+\/?[lLi]/i.test(t))return 'mmol/L';
+    if(/^m[gqo]{1,2}\s*[\/r]\s*d\s*[lI1i]\.?$|^mgid[li1]$|^mg\/dl\.?$/i.test(t))return 'mg/dL';
+    if(/^[gq]\s*[\/i]\s*d\s*[lI1i]\.?$|^gid[li1]$/i.test(t))return 'g/dL';
+    if(/^u\s*i?\s*\/\s*[lI1]$/i.test(t))return 'U/L';
+    if(/^(?:micro\s*[lI1]?\s*u\s*[i1l]?|µ\s*u\s*i|u\s*u\s*i|mc\s*u\s*i)\s*\/\s*m\s*[lI1]$/i.test(t))return 'µUI/mL';
+    if(/^%$/.test(t))return '%';if(/^f[lI1]$/.test(t))return 'fL';if(/^pg$/.test(t))return 'pg';
+    return '';
+  }
+  function unitTokenAfterValue(v={}){
+    const line=lineOf(v);const val=Number(v.value);if(!line||!Number.isFinite(val))return '';
+    for(const f of [String(val),String(val).replace('.',','),val.toFixed(1),val.toFixed(1).replace('.',','),val.toFixed(2),val.toFixed(2).replace('.',',')]){const i=line.indexOf(f);if(i<0)continue;const tok=(line.slice(i+f.length).replace(/^[\s*>H<]+/,'').match(/^[a-zµ%][a-zµ%/\d.^]*/i)||[''])[0];if(tok)return tok.replace(/\.$/,'');}
+    return '';
+  }
+  function unitFromLine(v={},allowed=[],accept=null){
+    const line=String(v.sourceLine||'');const val=Number(v.value);if(!line||!Number.isFinite(val))return '';
+    const forms=[String(val),String(val).replace('.',','),val.toFixed(1),val.toFixed(1).replace('.',','),val.toFixed(2),val.toFixed(2).replace('.',',')];
+    for(const f of forms){let i=line.indexOf(f);while(i>=0){const before=line[i-1]||' ';const after=line[i+f.length]||' ';if(!/[\d.,]/.test(before)&&!/[\d]/.test(after)){
+        const toks=line.slice(i+f.length).replace(/^[\s*>H<]+/,'').split(/\s+/).slice(0,3);
+        for(const tk of toks){const u=unitTokenNorm(tk)||(/^[a-zµ]{1,3}\/[a-z]{1,3}$/i.test(tk)?tk:'');if(u&&allowed.includes(unitDim(u))&&(!accept||accept(u)))return u;}
+        break;}i=line.indexOf(f,i+1);}}
+    return '';
+  }
+  const ABS_IDS=['neutrophils','lymphocytes','monocytes','eosinophils','basophils'];
+  const DIMS={hemoglobin:['mass','molar'],hba1c_percent:['%','mmolmol'],hba1c_mmol:['mmolmol','%'],ast:['enz'],alt:['enz'],ggt:['enz'],alp:['enz'],lipase:['enz'],platelets:['count'],wbc:['count','countplain'],rbc:['count','countplain'],sodium:['molar'],potassium:['molar'],calcium:['mass','molar'],glucose_blood:['mass','molar'],creatinine_blood:['mass','molar'],urea:['mass','molar'],ferritin:['mass'],tsh:['horm'],mcv:['fl'],mch:['pg'],mchc:['mass','%'],rdw:['%'],hematocrit:['%'],chol_total:['mass','molar'],hdl:['mass','molar'],ldl:['mass','molar'],triglycerides:['mass','molar'],bilirubin_total:['mass','molar'],bilirubin_direct:['mass','molar'],bilirubin_indirect:['mass','molar'],uric_acid:['mass','molar'],iron:['mass','molar'],ft4:['mass','molar'],ft3:['mass','molar'],vitamin_d:['mass','molar'],vitamin_d_25oh:['mass','molar'],psa_total:['mass'],nt_probnp:['mass'],creatinine_urine:['mass','molar'],acr:['ratio']};
+  for(const a of ABS_IDS){DIMS[a+'_pct']=['%'];DIMS[a+'_abs']=['count'];}
+  const URINE_CTX_RE=/\burin|sedimento|esame\s+chimico|\/campo\b/i;
+  function catalogName(id){const p=(H.PARAMS||[]).find(x=>x.id===id);return p?p.name:'';}
+  function setIdentity(v,id,name,why){v.identityFrom=v.identityFrom||{id:v.parameterId,name:v.parameterName};v.parameterId=id;v.parameterName=name;v.test=name;v.identityReason=why;}
+  function identityPass(doc){
+    for(const v of doc.labValues||[]){
+      if(!v||v.editedByUser)continue;
+      const id=String(v.parameterId||''),val=Number(v.value),dim=unitDim(v.unit)||unitDim(unitTokenNorm(v.unit));
+      const line=String(v.sourceLine||''),ctx=`${line} ${v.labSection||''}`;const ref=refNumbers(String(v.range?.raw||''));
+      const nm=String(v.parameterName||'').toLowerCase();
+      // sedimento urinario: eritrociti e leucociti per microlitro, pochi elementi
+      if((id==='rbc'||id==='wbc')&&dim==='countplain'&&val<1000&&(URINE_CTX_RE.test(ctx)||(ref&&ref.hi<=60)||/fino\s*a|≤|</.test(String(v.range?.raw||'')))){setIdentity(v,id==='rbc'?'urine_rbc':'urine_wbc',id==='rbc'?'Eritrociti urinari':'Leucociti urinari','sedimento urinario');continue;}
+      if(id==='creatinine_blood'&&URINE_CTX_RE.test(ctx)){setIdentity(v,'creatinine_urine',catalogName('creatinine_urine')||'Creatinina urinaria','creatinina nelle urine');continue;}
+      if(/^hba1c/.test(id)&&dim==='mass'){setIdentity(v,'hemoglobin',catalogName('hemoglobin')||'Emoglobina','unita in g/dL: e\' emoglobina');continue;}
+      if(['ast','alt','ggt','alp'].includes(id)&&(dim==='count'||(ref&&ref.lo>=100&&ref.hi>=300&&ref.hi<=700&&val>=20))){setIdentity(v,'platelets',catalogName('platelets')||'Piastrine','unita e riferimento delle piastrine');continue;}
+      const pctBase=id.replace(/_pct$/,'');if(/_pct$/.test(id)&&ABS_IDS.includes(pctBase)&&(dim==='count'||((dim!=='%'||(ref&&ref.hi<=15))&&unitFromLine(v,['count'])))){if(dim!=='count'||String(v.unit||'').trim()==='%'){const u=unitFromLine(v,['count']);if(u){v.unitRepairedFrom=v.unit||'(vuota)';v.unit=u;v.unitRepairCertain=true;}}setIdentity(v,pctBase+'_abs',catalogName(pctBase+'_abs')||v.parameterName,'valore assoluto');continue;}
+      if(id==='urine_specific_gravity'&&val>100&&val<1100){v.value=Math.round(val)/1000;continue;}
+      if(/^custom/.test(id)&&/^psa$/i.test(String(v.parameterName||'').trim())){setIdentity(v,'psa_total',catalogName('psa_total')||'PSA totale','PSA senza altra indicazione: PSA totale');continue;}
+      if(id==='calcium'&&dim==='molar'&&(val<1.8||(ref&&ref.hi<1.8))){setIdentity(v,'custom_calcio_ionizzato','Calcio ionizzato','calcio ionizzato (mmol/L, riferimento intorno a 1,2)');continue;}
+      if((id==='chol_total'||/^colesterolo(?:\s+totale)?$/i.test(String(v.parameterName||'').trim()))&&/colesterolo\s*[-.]?\s*ldl|\bldl\b/i.test(line)&&!/hdl/i.test(line)){setIdentity(v,'ldl',catalogName('ldl')||'Colesterolo LDL','colesterolo LDL');continue;}
+      if((id==='chol_total'||/^colesterolo(?:\s+totale)?$/i.test(String(v.parameterName||'').trim()))&&/colesterolo\s*[-.]?\s*hdl|\bhdl\b/i.test(line)&&!/ldl/i.test(line)){setIdentity(v,'hdl',catalogName('hdl')||'Colesterolo HDL','colesterolo HDL');continue;}
+      // albumina: siero (g/dL), frazione dell'elettroforesi (%), urine (mg/dL, mg/L)
+      if(/^albumin/i.test(nm)||id==='albumin_urine'||/^custom_albumin/.test(id)){
+        const u=String(v.unit||'').toLowerCase().replace(/\s+/g,'');
+        if(dim==='%'){setIdentity(v,'custom_albumina_pct','Albumina % (elettroforesi)','frazione dell\'elettroforesi');continue;}
+        if(dim==='mass'&&/^g\/(?:d)?l$|gid|g\/i/.test(u)&&!/mg/.test(u)){setIdentity(v,'custom_albumina','Albumina','albumina nel sangue');continue;}
+        if(dim==='mass'&&/^mg\/l$/.test(u)){setIdentity(v,'albumin_urine',catalogName('albumin_urine')||'Albumina urinaria','albumina nelle urine');continue;}
+        if(dim==='mass'&&/mg\/d/.test(u)){setIdentity(v,'custom_albumina_urinaria','Albumina urinaria (striscia)','albumina nelle urine');continue;}
+        if(dim&&dim!=='?'){v.identityMismatch=`l'unità ${v.unit} non è compatibile con l'albumina`;continue;}
+      }
+      // coagulazione: il rapporto (ratio) e' un esame diverso dai secondi
+      if(/^custom/.test(id)&&/\b(?:a?ptt?|tempo\s+di\s+(?:tromboplastina|protrombina))\b/i.test(`${nm} ${line}`)&&/\bratio\b|rapporto|\binr\b/i.test(line)&&!/ratio|rapporto|inr/i.test(nm)){setIdentity(v,id+'_ratio',`${v.parameterName} ratio`,'rapporto della coagulazione');continue;}
+      const allowed=DIMS[id];
+      // "ng/L" sulla riga e "g/L" salvato: vale quello della riga
+      {const after=unitTokenAfterValue(v);if(after&&v.unit&&after.toLowerCase()!==String(v.unit).toLowerCase()&&after.toLowerCase().endsWith(String(v.unit).toLowerCase().replace(/\s+/g,''))&&/^(?:n|µ|u|p|m|k)/i.test(after)){v.unitRepairedFrom=v.unit;v.unit=after;v.unitRepairCertain=true;}}
+      const dimNow=unitDim(v.unit);
+      // unita' della famiglia giusta ma di scala sbagliata (ferritina in g/L, calcio in g/dL, urea in g/dL)
+      const P0=(H.PARAMS||[]).find(x=>x.id===id);const precise=(P0?.units||[]).map(u=>H.canonicalUnitKey?.(u)||u);
+      {const nu=unitTokenNorm(v.unit);if(nu&&nu!==v.unit&&precise.includes(H.canonicalUnitKey?.(nu)||nu)){v.unitRepairedFrom=v.unit;v.unit=nu;v.unitRepairCertain=true;}}
+      if(precise.length&&['mass','molar','enz','horm'].includes(dimNow)&&!precise.includes(H.canonicalUnitKey?.(v.unit||'')||'')){
+        const u=unitFromLine(v,allowed||[],x=>precise.includes(H.canonicalUnitKey?.(x)||x));if(u){v.unitRepairedFrom=v.unit;v.unit=u;v.unitRepairCertain=true;continue;}
+        if(!(id==='hemoglobin'||id==='mchc'||/^hba1c/.test(id))){v.identityMismatch=`l'unità «${v.unit}» non è quella dell'esame ${catalogName(id)}`;continue;}
+      }
+      // unita' salvata incompatibile o illeggibile: si rilegge dalla riga del referto
+      if(allowed&&(dim==='?'||!dim||!allowed.includes(dim))){const u=unitFromLine(v,allowed);if(u){v.unitRepairedFrom=v.unit||'(vuota)';v.unit=u;v.unitRepairCertain=true;continue;}}
+      if(allowed&&dim&&dim!=='?'&&!allowed.includes(dim)){
+        if((id==='wbc'||id==='rbc')&&dim==='countplain')continue;
+        v.identityMismatch=`l'unità «${v.unit}» non è compatibile con ${catalogName(id)||v.parameterName}`;
+      }
+      else if(allowed&&dim==='?')v.unitUnreadable=true;
+    }
+    // nome mostrato uguale ovunque: per gli esami del catalogo, il nome del catalogo
+    for(const v of doc.labValues||[]){if(!v||v.editedByUser)continue;const n=catalogName(v.parameterId);if(/1[.,]\s*25|libero|free|diretta|indiretta|ratio|rapporto/i.test(String(v.parameterName||''))&&!/1[.,]\s*25|libero|free|diretta|indiretta|ratio|rapporto/i.test(n))continue;if(n&&v.parameterName!==n){v.originalName=v.originalName||v.parameterName;v.parameterName=n;v.test=n;}}
+  }
+  // Esami delle urine con striscia scritti come numero con riferimento "Assente"
+  // ("Bilirubina 0 mg/dL Assente"): sono risultati a parole, vanno con gli altri.
+  const STRIP_RE=/^(?:glucosio|chetoni|corpi chetonici|bilirubina|sangue|emoglobina|proteine|albumina|urobilinogeno|nitriti|leucociti|esterasi)/i;
+  function stripToQualitative(doc){
+    const rows=doc.labValues||[];if(!rows.length)return;const keep=[];const q=Array.isArray(doc.qualitativeResults)?doc.qualitativeResults:[];
+    for(const v of rows){
+      const raw=String(v?.range?.raw||'').trim();const val=Number(v?.value);
+      const name=String(v?.originalName||v?.parameterName||'').trim();
+      if(v&&Number.isFinite(val)&&val>0&&v.unit&&/^(?:assente|assenti|negativ[oa])$/i.test(raw)&&!v.editedByUser){v.range={raw:'Assente',operator:'<=',limit:0};v.status='alto';v.statusFinal=true;v.referenceQualitative=true;keep.push(v);continue;}
+      const lineAbs=!raw&&val===0&&/\b(?:assent[ei]|negativ[oa])\b/i.test(String(v?.sourceLine||''));
+      if(v&&!v.editedByUser&&Number.isFinite(val)&&(/^(?:assente|assenti|negativ[oa])$/i.test(raw)||lineAbs)&&(STRIP_RE.test(name)||/^urine_/.test(String(v.parameterId||'')))&&(!v.unit||/mg\s*\/\s*dl|mg\s*\/\s*l|u\s*\/\s*dl|\/\s*µl|\/\s*ul/i.test(v.unit))){
+        const fmtN=n=>String(Math.round(n*1000)/1000).replace('.',',');
+        q.push({test:name.replace(/\s+urinari[oae]?$/i,''),result:val===0?'Assente':`${fmtN(val)} ${v.unit||''}`.trim(),reference:'Assente',status:val===0?'nei limiti':'alterato',resultFamily:val===0?'neg':'pos',sourceLine:v.sourceLine||'',pageNumber:v.pageNumber,labSection:v.labSection||'Esame urine',fromNumeric:true,sampleDate:v.sampleDate,sampleTime:v.sampleTime});
+        continue;
+      }
+      keep.push(v);
+    }
+    if(keep.length!==rows.length){doc.labValues=keep;doc.qualitativeResults=q;}
+  }
+  // Segno "<" o ">" davanti al risultato e stato calcolato per ultimo
+  function censoredAndFinalStatus(doc){
+    for(const v of doc.labValues||[]){
+      if(!v)continue;const val=Number(v.value);if(!Number.isFinite(val))continue;
+      if(doc.complexClinicalContainer===true&&!v.editedByUser&&(!String(v.sourceLine||'').trim()||v.sourceLineLost))v.unverifiable=true;
+      // numero con riferimento "Assente" (striscia urinaria): presente = fuori norma, gia' deciso
+      if(v.referenceQualitative&&!v.editedByUser){v.status='alto';v.statusFinal=true;continue;}
+      // valore fuori da ogni possibilita' fisiologica rispetto all'intervallo tipico dell'esame
+      if(!v.editedByUser&&!v.identityMismatch&&val>0){const ext=H.externalReferenceFor?.({parameterId:v.parameterId,parameterName:v.parameterName,unit:v.unit,value:v.value});const eLo=Number(ext?.min??ext?.low),eHi=Number(ext?.max??ext?.high);
+        if(Number.isFinite(eHi)&&eHi>0&&(val>eHi*15||(Number.isFinite(eLo)&&eLo>0&&val<eLo/15)))v.outOfScale=true;}
+      const line=String(v.sourceLine||'');
+      if(!v.editedByUser&&line){
+        const ln=lineOf(v);const re=/(?<![\d.,])(\d+(?:[.,]\d+)?)(?![\d])/g;let mm;
+        while((mm=re.exec(ln))){if(Math.abs(Number(mm[1].replace(',','.'))-val)<1e-9){const pre=ln.slice(Math.max(0,mm.index-3),mm.index);const sg=pre.match(/([<>≤≥])\s*$/);if(sg)v.censored=sg[1]==='≤'?'<':sg[1]==='≥'?'>':sg[1];break;}}
+      }
+      const r=v.range||null;const lo=Number(r?.min??r?.low),hi=Number(r?.max??r?.high),lim=Number(r?.limit),op=String(r?.operator||'');
+      let st='';
+      if(v.censored==='<'){if(Number.isFinite(hi)&&val<=hi&&(!Number.isFinite(lo)||val>lo))st='nei limiti';else if(Number.isFinite(lo)&&val<=lo)st='basso';else if(Number.isFinite(lim)&&/</.test(op)&&val<=lim)st='nei limiti';}
+      else if(v.censored==='>'){if(Number.isFinite(hi)&&val>=hi)st='alto';else if(Number.isFinite(lo)&&val>=lo&&Number.isFinite(hi)&&val<hi)st='';else if(Number.isFinite(lim)&&/>/.test(op)&&val>=lim)st='nei limiti';}
+      else if(Number.isFinite(lo)||Number.isFinite(hi)||Number.isFinite(lim)){try{st=H.statusFromRange(val,r,'')||'';}catch(_){}
+        if(Number.isFinite(lim)&&Math.abs(val-lim)<1e-9&&!/[*>]|\bH\b/.test(line.slice(line.indexOf(String(val))+String(val).length,line.indexOf(String(val))+String(val).length+4)))st='nei limiti';}
+      if(st&&st!=='da verificare'){v.status=st;v.statusFinal=true;}
+      else if(r===null&&v.referenceDropped){v.status='da verificare';v.statusFinal=true;
+        // "<20 valori insufficienti": sotto la soglia di carenza il valore e' basso
+        const mb=line.match(/<\s*(\d+(?:[.,]\d+)?)\s*(?:\S+\s+){0,2}(?:insufficien|carenz|deficit)/i);
+        if(mb&&val<Number(mb[1].replace(',','.'))){v.status='basso';v.statusFromBand=true;}}
+      // risultato mostrato: con il segno, o il valore corretto se diverso da quello letto
+      const rawNum=Number(String(v.rawValue??'').replace(',','.').replace(/^[<>≤≥]\s*/,''));
+      if(v.censored)v.displayResult=`${v.censored} ${String(val)}`;
+      else if(v.rawValue!=null&&String(v.rawValue).trim()!==''&&Number.isFinite(rawNum)&&Math.abs(rawNum-val)>1e-9)v.displayResult=String(val);
+      // simbolo del laboratorio accanto al valore che contraddice lo stato
+      if(line&&!v.editedByUser){
+        const s0=String(val),forms=[s0,s0.replace('.',','),val.toFixed(1),val.toFixed(1).replace('.',','),val.toFixed(2),val.toFixed(2).replace('.',',')];
+        let mark='';const line2=lineOf(v);for(const f of forms){const i=line2.indexOf(f);if(i<0)continue;const after=line2.slice(i+f.length,i+f.length+10);const mm=after.match(/^\s*(?:([<>])(?!\s*\d)|(\*)(?!\s*(?:10|x|\d))|\b([HL])\b)/);if(mm){mark=mm[1]||mm[2]||mm[3];break;}}
+        if(mark){const exp=mark==='>'||mark==='H'?'alto':mark==='<'||mark==='L'?'basso':'fuori';
+          const hasRef=Number.isFinite(lo)||Number.isFinite(hi)||Number.isFinite(lim);
+          if(!hasRef){v.status=exp==='fuori'?'alterato':exp;v.statusFinal=true;v.statusFromLabMark=true;}
+          else if((exp==='alto'&&v.status!=='alto')||(exp==='basso'&&v.status!=='basso')||(exp==='fuori'&&v.status==='nei limiti')){
+            // riferimento con la virgola persa ("11.6 - 143"): se spostandola lo stato torna con il simbolo, era quello
+            const p=refNumbers(String(r?.raw||''));let fixed=false;
+            if(p&&exp!=='fuori')for(const [a,b] of [[1,0.1],[0.1,1],[1,0.01],[0.1,0.1]]){if((a!==1&&!p.loInt)||(b!==1&&!p.hiInt))continue;const L=p.lo*a,Hh=p.hi*b;if(!(L<Hh))continue;
+              const st2=val>Hh?'alto':val<L?'basso':'nei limiti';if(st2===exp){const f=n=>String(Math.round(n*1e6)/1e6).replace('.',',');v.referenceRepairedFrom=r.raw;v.referenceRepairCertain=false;v.range={...r,raw:`${f(L)} - ${f(Hh)}`,min:L,max:Hh,low:L,high:Hh};v.status=st2;v.statusFinal=true;fixed=true;break;}}
+            if(!fixed)v.labMarkConflict=mark;}}
+      }
+    }
+  }
+
   // Intervalli di riferimento con la virgola persa nella scansione ("3.4 - 45",
   // "34 - 4.5", "390 - 510" per 3,90 - 5,10). Regola generale:
   // 1) se lo stesso esame nello stesso referto ha un intervallo ripetuto e pulito,
@@ -6357,11 +6533,24 @@ const HealthExtractors = (() => {
   // 3) se il valore sembra lontanissimo dall'intervallo (oltre 20 volte) e i due
   //    estremi sono numeri senza virgola, si prova a spostarla in entrambi.
   // Nei casi 2 e 3 il valore resta "da verificare" con il motivo.
+  function lineOf(v={}){
+    const line=String(v.sourceLine||'');const t=line.split(/\s+/).filter(Boolean);if(t.length<6)return line;
+    let same=0;for(let i=0;i+1<t.length;i++)if(t[i]===t[i+1])same++;
+    if(same/(t.length/2)<0.6)return line;
+    const out=[];for(const x of t)if(out[out.length-1]!==x)out.push(x);return out.join(' ');
+  }
+  // numero di un riferimento: "5 320" e' 5320; "1.600" resta 1,6 qui e si decide sotto
+  const REF_NUM='(\\d{1,3}(?: \\d{3})+(?![\\d.,])|\\d+(?:[.,]\\d+)?)';
+  const REF_PAIR_RE=new RegExp(`${REF_NUM}\\s*(?:-|a|÷|\\+|=)\\s*${REF_NUM}`);
   function refNumbers(raw=''){
-    const t=String(raw||'').replace(/[–—÷]/g,'-');
-    const m=t.match(/(\d+(?:[.,]\d+)?)\s*(?:-|a)\s*(\d+(?:[.,]\d+)?)/);if(!m)return null;
-    const a=Number(m[1].replace(',','.')),b=Number(m[2].replace(',','.'));if(!Number.isFinite(a)||!Number.isFinite(b))return null;
-    return {lo:a,hi:b,loInt:!/[.,]/.test(m[1]),hiInt:!/[.,]/.test(m[2]),loDigits:m[1].replace(/[.,]/g,'').length,hiDigits:m[2].replace(/[.,]/g,'').length};
+    const t=String(raw||'').replace(/[–—]/g,'-');
+    if(/\bore\b|\d{1,2}:\d{2}/i.test(t))return null;
+    const m=t.match(REF_PAIR_RE);if(!m)return null;
+    const num=x=>/ /.test(x)?Number(x.replace(/ /g,'')):Number(x.replace(',','.'));
+    let a=num(m[1]),b=num(m[2]);if(!Number.isFinite(a)||!Number.isFinite(b))return null;
+    // "700 - 1.600": il punto e' il separatore delle migliaia
+    if(a>b&&/^\d{1,3}\.\d{3}$/.test(m[2])){const bb=Number(m[2].replace('.',''));if(bb>a)b=bb;}
+    return {lo:a,hi:b,loInt:!/[.,]/.test(m[1]),hiInt:!/[.,]/.test(m[2]),loDigits:m[1].replace(/[., ]/g,'').length,hiDigits:m[2].replace(/[., ]/g,'').length,text:m[0]};
   }
   const near=(a,b)=>Math.abs(a-b)<=1e-9*Math.max(1,Math.abs(a),Math.abs(b));
   const r6=n=>Math.round(n*1e6)/1e6;
@@ -6372,6 +6561,8 @@ const HealthExtractors = (() => {
     try{const st=H.statusFromRange?.(Number(v.value),v.range,'');if(st)v.status=st;}catch(_){}
   }
   const INTERPRETIVE_RE=/alterat|diabet|rischio|desiderabil|ottimal|digiuno|\bifg\b|carenz|insufficien|tossic|cut-?off|picco|fase\s|menopaus|gravidanz|trimestr/i;
+  // fasce di interpretazione che non sono il riferimento del laboratorio ("desiderabile" invece lo e')
+  const BAND_RE=/alterat|diabet|(?:moderat|alt|elevat|medi)[oa]\s+rischio|rischio\s+(?:moderat|alt|elevat|medi)|moderato|digiuno|\bifg\b|carenz|insufficien|tossic/i;
   function refLimit(raw=''){
     const m=String(raw||'').trim().match(/^(?:(<=|>=|≤|≥|<|>)|(fino\s*a|inferiore\s+a|minore\s+di)|(superiore\s+a|maggiore\s+di))\s*(\d+(?:[.,]\d+)?)\s*$/i);
     if(!m)return null;const limit=Number(m[4].replace(',','.'));if(!Number.isFinite(limit))return null;
@@ -6385,24 +6576,76 @@ const HealthExtractors = (() => {
   }
   // riferimento scritto sulla riga del referto ma non letto ("Troponina 41 ng/L fino a 14")
   function referenceFromLine(v={}){
-    const line=String(v.sourceLine||'');if(!line||/^correzione\s+manuale$/i.test(line.trim())||/inserito manualmente/i.test(line))return null;
-    if(INTERPRETIVE_RE.test(line))return null;
+    const line=lineOf(v).replace(/(\d)\s+i\s+(\d)/g,'$1 - $2').replace(/(\d+)\s*-\s*(\d):(\d{2})\b/g,(m,a,b,c)=>/:/.test(a)?m:`${a} - ${b}.${c}`);if(!line||/^correzione\s+manuale$/i.test(line.trim())||/inserito manualmente/i.test(line))return null;
+    if(BAND_RE.test(line)&&!/desiderabil/i.test(line))return null;
     const val=Number(v.value);if(!Number.isFinite(val))return null;
-    const nums=[...line.matchAll(/\d+(?:[.,]\d+)?/g)];const first=nums.find(m=>near(Number(m[0].replace(',','.')),val));if(!first)return null;
-    const tail=line.slice(first.index+first[0].length).replace(/\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s+\d{1,2}[:.]\d{2}\b/g,' ');
-    let m=tail.match(/fino\s*a\s*(\d+(?:[.,]\d+)?)/i)||tail.match(/(?:^|\s)(?:≤|<=)\s*(\d+(?:[.,]\d+)?)/);
+    const nums=[...line.matchAll(/\d{1,3}(?: \d{3})+(?![\d.,])|\d+(?:[.,]\d+)?/g)];const first=nums.find(m=>near(/ /.test(m[0])?Number(m[0].replace(/ /g,'')):Number(m[0].replace(',','.')),val));if(!first)return null;
+    const tail=line.slice(first.index+first[0].length).replace(/\b\d{1,2}\/\d{1,2}(?:\/\d{2,4})?\s+\d{1,2}[:.]\d{2}\b/g,' ').replace(/\bore\s*\d{1,2}[:.]\d{2}(?:\s*-\s*\d{1,2}[:.]\d{2})?/gi,' ').replace(/\b\d{1,2}:\d{2}\b/g,' ');
+    let m=tail.match(/fin[oa]\s*a\s*(\d+(?:[.,]\d+)?)/i)||tail.match(/(?:^|\s)(?:≤|<=)\s*(\d+(?:[.,]\d+)?)/);
     if(m)return {limit:{operator:'≤',limit:Number(m[1].replace(',','.'))},raw:`≤ ${m[1]}`};
     m=tail.match(/(?:^|\s)<\s*(\d+(?:[.,]\d+)?)/);
     if(m)return {limit:{operator:'<',limit:Number(m[1].replace(',','.'))},raw:`< ${m[1]}`};
-    const pairs=[...tail.matchAll(/(?:^|[\s|])(\d+(?:[.,]\d+)?)\s*[-–]\s*(\d+(?:[.,]\d+)?)(?![\d\/^])/g)];
+    const pairs=[...tail.matchAll(/(?:^|[\s|])(\d{1,3}(?: \d{3})+|\d+(?:[.,]\d+)?)\s*[-–÷+=]\s*(\d{1,3}(?: \d{3})+(?![\d.,])|\d+(?:[.,]\d+)?)(?![\d\/^])/g)];
     if(pairs.length!==1)return null;
-    const lo=Number(pairs[0][1].replace(',','.')),hi=Number(pairs[0][2].replace(',','.'));
+    const pn=x=>/ /.test(x)?Number(x.replace(/ /g,'')):Number(x.replace(',','.'));
+    let lo=pn(pairs[0][1]),hi=pn(pairs[0][2]);
+    // "440 - 5.80": il primo estremo ha perso la virgola
+    if(lo>hi&&/^\d+$/.test(pairs[0][1])&&/[.,]/.test(pairs[0][2])){const dec=(pairs[0][2].split(/[.,]/)[1]||'').length;const k=Math.pow(10,dec);const lo2=lo/k;if(lo2<hi&&hi/lo2<=5)return {lo:lo2,hi,raw:`${lo2.toFixed(dec)} - ${pairs[0][2]}`};}
     if(!(lo<hi)||(lo===10&&/^\d$/.test(pairs[0][2])))return null;
     if(val<lo/20||val>hi*20)return null;
     return {lo,hi,raw:`${pairs[0][1]} - ${pairs[0][2]}`};
   }
   function repairReferences(doc){
     const rows=Array.isArray(doc.labValues)?doc.labValues:[];if(!rows.length)return;
+    // riferimento salvato che non compare nella riga del referto: si rilegge dalla riga
+    for(const v of rows){
+      if(!v||v.editedByUser||!v.range||!v.sourceLine)continue;const raw=String(v.range.raw||'');const nums=raw.match(/\d+(?:[.,]\d+)?/g)||[];
+      const line=lineOf(v);if(v.referenceSource&&typeof v.referenceSource==='object')continue;
+      const fl=referenceFromLine({...v,range:null});
+      if(!nums.length)continue;
+      if(nums.every(n=>line.includes(n)||line.includes(n.replace(',','.'))||line.includes(n.replace('.',',')))){
+        // tutti i numeri ci sono ma la riga ne dice di piu' ("5" e' l'inizio di "5.80")
+        const fn=String(fl?.raw||'').match(/\d+(?:[.,]\d+)?/g)||[];
+        if(!(fl&&fn.length===nums.length&&fn.join('|')!==nums.join('|')&&nums.every((n,i)=>fn[i].replace(/[.,]/g,'').startsWith(n.replace(/[.,]/g,'')))))continue;
+      }
+      if(fl&&Number.isFinite(fl.lo)){v.referenceRepairedFrom=raw;v.referenceRepairCertain=true;v.range={raw:fl.raw,min:fl.lo,max:fl.hi,low:fl.lo,high:fl.hi};}
+    }
+    // riferimento esterno al posto di quello del laboratorio scritto sulla riga: vince il laboratorio
+    for(const v of rows){
+      if(!v||v.editedByUser||!v.range||!(v.referenceSource&&typeof v.referenceSource==='object'||/external|esterno/i.test(String(v.statusSource||''))))continue;
+      const fl=referenceFromLine({...v,range:null});
+      if(fl&&Number.isFinite(fl.lo)){v.range={raw:fl.raw,min:fl.lo,max:fl.hi,low:fl.lo,high:fl.hi};v.referenceSource=null;v.statusSource='laboratorio';v.statusSourceLabel='';v.referenceFromLine=true;}
+      else if(fl&&fl.limit){v.range={raw:fl.raw,operator:fl.limit.operator,limit:fl.limit.limit};v.referenceSource=null;v.statusSource='laboratorio';v.statusSourceLabel='';v.referenceFromLine=true;}
+    }
+    for(const v of rows){
+      if(!v||v.editedByUser||!v.range)continue;const raw0=String(v.range.raw||'').trim();
+      // un orario non e' un riferimento ("ore 7:00 - 9:00")
+      if(/\bore\b|\d{1,2}:\d{2}/i.test(raw0)){v.range=null;v.referenceDropped='orario';continue;}
+      // fascia interpretativa (diabete, rischio, desiderabile...) usata come riferimento del laboratorio
+      const line=String(v.sourceLine||'');const iw=line.search(BAND_RE);
+      if(iw>0){const nums=(raw0.match(/\d+(?:[.,]\d+)?/g)||[]);const before=line.slice(0,iw);
+        // il riferimento e' una fascia se i suoi numeri stanno dopo la parola di fascia o subito prima (entro 20 caratteri)
+        const lastNum=nums.length?line.lastIndexOf(nums[nums.length-1],iw):-1;
+        const nearBand=lastNum>=0&&iw-lastNum<=22&&!/(?:^|\s)\d+(?:[.,]\d+)?(?=\s|$)/.test(line.slice(lastNum+nums[nums.length-1].length,iw));
+        if(nums.length&&(!nums.every(n=>before.includes(n))||nearBand)){
+          if(nearBand){const firstNum=line.indexOf(nums[0]);v.sourceLineBefore=line.slice(0,firstNum);}
+          const fl=referenceFromLine({...v,sourceLine:v.sourceLineBefore||before});delete v.sourceLineBefore;
+          if(fl&&Number.isFinite(fl.lo)){v.range={raw:fl.raw,min:fl.lo,max:fl.hi,low:fl.lo,high:fl.hi};}
+          else if(fl&&fl.limit){v.range={raw:fl.raw,operator:fl.limit.operator,limit:fl.limit.limit};}
+          else {v.range=null;}
+          v.referenceDropped='fascia interpretativa';}
+      }
+      // riferimento con le migliaia ("700 - 1.600", "5 320 - 12 920") letto male
+      const p=refNumbers(String(v.range?.raw||''));
+      if(p&&p.lo<p.hi&&(Number(v.range.max)!==p.hi||Number(v.range.min)!==p.lo)&&(Number(v.range.min)>Number(v.range.max)||!Number.isFinite(Number(v.range.max))||/\d \d{3}|\d\.\d{3}/.test(v.range.raw))){v.range={...v.range,min:p.lo,max:p.hi,low:p.lo,high:p.hi};}
+      // valore e riferimento tutti scritti con il punto delle migliaia ("7.606" e "5.300 - 12.900")
+      {const rv0=String(v.rawValue??'').trim();const toks=(String(v.range?.raw||'').match(/\d+(?:[.,]\d+)?/g)||[]);
+        const ext0=H.externalReferenceFor?.({parameterId:v.parameterId,parameterName:v.parameterName,unit:v.unit,value:v.value});const small=v.parameterId==='urine_specific_gravity'||(ext0&&Number(ext0.max??ext0.high)<100);
+        if(!small&&/^[1-9]\d{0,2}\.\d{3}$/.test(rv0)&&toks.length===2&&toks.every(t=>/^[1-9]\d{0,2}\.\d{3}$/.test(t))){const k=x=>Number(x.replace('.',''));v.readValue=Number(v.value);v.value=k(rv0);v.valueRepairedDecimal=true;v.range={...v.range,min:k(toks[0]),max:k(toks[1]),low:k(toks[0]),high:k(toks[1])};continue;}}
+      // valore con il punto delle migliaia letto come decimale ("7.606" con riferimento 5320 - 12920)
+      const val0=Number(v.value),rv=String(v.rawValue??'').trim();
+      if(p&&p.lo>=1000&&val0>0&&val0<p.lo/100&&/^\d{1,3}[.,]\d{3}$/.test(rv)){v.readValue=val0;v.value=Number(rv.replace(/[.,]/,''));v.valueRepairedDecimal=true;}
+    }
     for(const v of rows){
       if(!v||v.editedByUser)continue;const val=Number(v.value);const raw=String(v.range?.raw||'').trim();
       // "cut-off" letto come unita' di misura: l'unita' vera e' subito dopo il valore
@@ -6443,11 +6686,13 @@ const HealthExtractors = (() => {
       if(!Number.isFinite(val)||val<=0||!p.loInt||!p.hiInt||p.lo<=0)return;
       // intervallo tipico dell'esame (letteratura): se spostando la virgola l'intervallo
       // letto gli corrisponde e quello originale e' 5 volte piu' grande, la virgola e' persa
-      const ext=H.externalReferenceFor?.({parameterId:v.parameterId,parameterName:v.parameterName,unit:v.unit,value:v.value});
+      const ext=H.externalReferenceFor?.({parameterId:v.parameterId,parameterName:v.parameterName,unit:unitTokenNorm(v.unit)||v.unit,value:v.value});
       const eLo=Number(ext?.min??ext?.low),eHi=Number(ext?.max??ext?.high);
       if(Number.isFinite(eLo)&&Number.isFinite(eHi)&&eLo>0&&p.lo>eLo*5){
         for(const k of [0.1,0.01]){const lo=p.lo*k,hi=p.hi*k;if(lo>=eLo/1.6&&lo<=eLo*1.6&&hi>=eHi/1.6&&hi<=eHi*1.6){setRange(v,lo,hi,raw,false);return;}}
       }
+      // valore dentro l'intervallo letto con la virgola spostata di un posto ("5,22" con "42-54")
+      if(val<p.lo/5&&p.lo>=10&&p.hi<100&&val>=p.lo/10/1.5&&val<=p.hi/10*1.5){setRange(v,p.lo/10,p.hi/10,raw,false);return;}
       if(val<p.lo/20||val>p.hi*20){
         for(const k of [0.1,0.01]){const lo=p.lo*k,hi=p.hi*k;if(lo<=val*3&&hi>=val/3){setRange(v,lo,hi,raw,false);return;}}
       }
@@ -6462,7 +6707,7 @@ const HealthExtractors = (() => {
   // documento. Se la data non si trova o non e' credibile, il valore e' "data incerta".
   const SAMPLE_HEADERS=[
     ['prelievo',/(?:data\s*(?:\/\s*ora\s*)?(?:del\s+)?prelievo|prelievo\s+(?:del|eseguito\s+il)|data\s+(?:di\s+)?campionamento|data\s+(?:di\s+)?raccolta)\s*[:.]?\s*(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})(?:\s+(?:ore\s+)?(\d{1,2})[:.](\d{2}))?/gi],
-    ['accettazione',/data\s*(?:\/\s*ora\s*)?(?:di\s+)?accettazione\s*[:.]?\s*(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})(?:\s+(\d{1,2})[:.](\d{2}))?/gi],
+    ['accettazione',/data\s*(?:\/\s*ora\s*)?(?:di\s+)?accettazione\s*[:.]?(?:(?!nasc|refert)[^\n]){0,28}?(?<![\d\/])(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})(?:\s+(\d{1,2})[:.](\d{2}))?/gi],
     ['richiesta',/(?:data\s*\/\s*ora\s+(?:di\s+)?richiesta|richiesta\s*:?\s*[\w\/°.-]*\s+del)\s*[:.]?\s*(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})(?:\s+(\d{1,2})[:.](\d{2}))?/gi],
     ['referto',/(?:referto\s+completato|data\s+(?:del\s+)?referto|refertato\s+il|data\s+(?:di\s+)?validazione)\s*[:.]?\s*(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{2,4})(?:\s+(\d{1,2})[:.](\d{2}))?/gi],
   ];
@@ -6480,7 +6725,7 @@ const HealthExtractors = (() => {
     if(!text||!Array.isArray(doc.labValues)||!doc.labValues.length)return;
     const key=`${doc.id||''}|${doc.updatedAt||''}|${text.length}|${doc.labValues.length}`;
     let H=sampleDateCache.get(key);
-    if(!H){H={headers:sampleHeaders(text),pages:[...text.matchAll(/===\s*PAGINA\s+(\d+)\s*===/g)].map(m=>m.index)};sampleDateCache.set(key,H);if(sampleDateCache.size>200)sampleDateCache.delete(sampleDateCache.keys().next().value);}
+    if(!H){H={headers:sampleHeaders(text),pages:[...text.matchAll(/===\s*PAGINA\s+(\d+)\s*===/g)].map(m=>m.index),reqs:[...text.matchAll(/richiesta\s*n[°o.]?\s*[:.]?\s*(\d[\w\/-]{3,})/gi)].map(m=>({i:m.index,n:m[1]}))};sampleDateCache.set(key,H);if(sampleDateCache.size>200)sampleDateCache.delete(sampleDateCache.keys().next().value);}
     const distinct=new Set(H.headers.map(h=>h.date));
     const multi=doc.complexClinicalContainer===true||distinct.size>=3;
     if(!multi)return;
@@ -6492,13 +6737,33 @@ const HealthExtractors = (() => {
     for(const v of doc.labValues){
       if(v.sampleDateSource==='utente')continue;
       const line=String(v.sourceLine||'');
-      if(!line||/^correzione\s+manuale$/i.test(line.trim())){v.sampleDateUncertain=true;v.sampleDateReason='riga del referto non disponibile';continue;}
+      if(!line||/^correzione\s+manuale$/i.test(line.trim())){
+        // riga perduta ma pagina nota: vale la data dell'intestazione di quella pagina
+        const pg=Number(v.pageNumber);
+        if(pg>0&&!v.pageCandidates&&H.pages[pg-1]!=null){const a=H.pages[pg-1],b=H.pages[pg]!=null?H.pages[pg]:text.length;const hs=H.headers.filter(x=>x.i>=a&&x.i<b&&x.kind!=='referto');const ds=new Set(hs.map(x=>x.date));
+          if(ds.size===1&&(!loOk||(hs[0].date>=loOk&&hs[0].date<=hiOk))){v.sampleDate=hs[0].date;v.sampleTime=hs.length===1?hs[0].time:'';v.sampleDateSource='pagina';v.sampleDateUncertain=true;v.sampleDateReason=`riga del referto non disponibile: data presa dall'intestazione della pagina ${pg}`;continue;}}
+        v.sampleDateUncertain=true;v.sampleDateReason='riga del referto non disponibile';continue;}
       const probe=line.slice(0,Math.min(40,line.length));
       let i=text.indexOf(probe,pos);if(i<0)i=text.indexOf(probe);
       if(i<0){v.sampleDateUncertain=true;v.sampleDateReason='riga non ritrovata nel documento';continue;}
       pos=i+1;
-      let pageStart=0,prevPageStart=0;for(const p of H.pages){if(p<=i){prevPageStart=pageStart;pageStart=p;}else break;}
-      let h=null;for(const x of H.headers){if(x.i<i&&x.i>=prevPageStart)h=x;else if(x.i>=i)break;}
+      let pageStart=0,prevPageStart=0,pageEnd=text.length;for(const p of H.pages){if(p<=i){prevPageStart=pageStart;pageStart=p;}else{pageEnd=p;break;}}
+      const RANK={prelievo:0,accettazione:1,richiesta:2};
+      const usable=H.headers.filter(x=>x.kind!=='referto');
+      let h=null,fromPrev=false;
+      // intestazione della stessa pagina, prima della riga
+      for(const x of usable){if(x.i<i&&x.i>=pageStart)h=x;else if(x.i>=i)break;}
+      // nessuna prima della riga: quella della stessa pagina scritta dopo (piede della pagina)
+      if(!h){const after=usable.filter(x=>x.i>i&&x.i<pageEnd).sort((a,b)=>RANK[a.kind]-RANK[b.kind]);if(after.length)h=after[0];}
+      // pagina senza data propria: la data di un'altra pagina con lo stesso numero di richiesta
+      if(!h&&H.reqs){const RK={prelievo:0,accettazione:1,richiesta:2};const req=[...H.reqs].reverse().find(r=>r.i<i&&r.i>=pageStart)||H.reqs.find(r=>r.i>i&&r.i<pageEnd);
+        if(req){const cands=[];for(const r of H.reqs){if(r.n!==req.n)continue;let a=0,b=text.length;for(const p of H.pages){if(p<=r.i)a=p;else{b=p;break;}}for(const x of usable)if(x.i>=a&&x.i<b)cands.push(x);}
+          const ds=new Set(cands.map(x=>x.date));if(cands.length&&ds.size===1){cands.sort((a,b)=>RK[a.kind]-RK[b.kind]);h=cands[0];}}}
+      // solo la data del referto sulla stessa pagina: vale, ma resta incerta
+      let onlyReport=false;
+      if(!h){const rp=H.headers.filter(x=>x.kind==='referto'&&x.i>=pageStart&&x.i<pageEnd);if(rp.length&&new Set(rp.map(x=>x.date)).size===1){h=rp[0];onlyReport=true;}}
+      // altrimenti la pagina precedente, ma la data resta incerta
+      if(!h){for(const x of usable){if(x.i<pageStart&&x.i>=prevPageStart)h=x;else if(x.i>=pageStart)break;}if(h)fromPrev=true;}
       let date=h?h.date:'',time=h?h.time:'',source=h?h.kind:'';
       // ora del prelievo scritta sulla riga stessa ("... 04/05 18:16")
       const row=line.match(/(?:^|\s)(\d{1,2})\/(\d{1,2})\s+(\d{1,2}):(\d{2})\s*$/);
@@ -6506,9 +6771,103 @@ const HealthExtractors = (() => {
       if(!date){v.sampleDateUncertain=true;v.sampleDateReason='data del prelievo non trovata';continue;}
       if(loOk&&(date<loOk||date>hiOk)){v.sampleDateUncertain=true;v.sampleDateReason='data del prelievo non credibile';continue;}
       v.sampleDate=date;v.sampleTime=time;v.sampleDateSource=source;
-      v.sampleDateUncertain=source==='referto';
-      if(v.sampleDateUncertain)v.sampleDateReason='trovata solo la data del referto';
+      v.sampleDateUncertain=(fromPrev||onlyReport)&&source!=='riga';
+      if(v.sampleDateUncertain)v.sampleDateReason=onlyReport?'trovata solo la data del referto':'data presa dalla pagina precedente';
     }
+  }
+
+  // Esami con risultato a parole (nitriti, chetoni, aspetto, HBsAg...): nome pulito,
+  // risultato separato dal riferimento, stato coerente con il riferimento.
+  const QUAL_NEG_RE=/^(?:assent[ei]|negativ[oaie]|non rilevat[oaie]|non rilevabil[ei]|assenza(?: di)? anomalie|normale|nulla da segnalare|non reattiv[oaie])$/i;
+  const QUAL_POS_RE=/^(?:present[ei]|positiv[oaie]|rilevat[oaie]|reattiv[oaie]|tracce)$/i;
+  const QUAL_WORD_RE=/^(?:assent[ei]|present[ei]|negativ[oaie]|positiv[oaie]|limpid[oa]|torbid[oa]|legg\.?\s*torbid[oa]|opalescente|normale|tracce)$/i;
+  const MATERIAL_RE=/\s+(?:siero(?:\/plasma)?|plasma|feci|urine|sangue|a\.capria)\s*\**$/i;
+  const PROSE_QUAL_RE=/valore desiderabile|si riferisce|copia cartacea|conforme all|firma|firmato|normativa|conservato secondo|eseguiti presso|controlli di qualit|interpretato|corretta valutazione|densit[àa] relativa non|esame eseguito presso|rappresentazione di un referto|^ementi$|^real-time$|^presenza$/i;
+  const METHOD_ONLY_RE=/^(?:mdrd|ckd-?epi|cockcroft|del metodo|pcr|metodo)$/i;
+  const URINE_STRIP_NAMES={'glucosio':'Glucosio urinario','bilirubina':'Bilirubina urinaria','emoglobina':'Emoglobina urinaria','sangue':'Emoglobina urinaria','proteine':'Proteine urinarie','albumina':'Proteine urinarie','chetoni':'Chetoni urinari','corpi chetonici':'Chetoni urinari','urobilinogeno':'Urobilinogeno','nitriti':'Nitriti','leucociti':'Leucociti urinari','esterasi leucocitaria':'Leucociti urinari'};
+  const QUAL_ALIAS={'corpi chetonici':'Chetoni','chetoni':'Chetoni','nitriti':'Nitriti','glucosio':'Glucosio','bilirubina':'Bilirubina','emoglobina':'Emoglobina','urobilinogeno':'Urobilinogeno','leucociti':'Leucociti','proteine':'Proteine','albumina':'Proteine','aspetto':'Aspetto','colore':'Colore','note':'Note'};
+  function qualFamily(x=''){const t=String(x||'').toLowerCase().replace(/\s*[*#.]+$/,'').trim();if(QUAL_NEG_RE.test(t)||/^<\s*\d/.test(t))return 'neg';if(QUAL_POS_RE.test(t))return 'pos';return '';}
+  function cap(x=''){const t=String(x||'').trim();if(!t)return t;const lower=t===t.toUpperCase()&&/[A-Z]/.test(t)?t.toLowerCase():t;return lower.charAt(0).toUpperCase()+lower.slice(1);}
+  const GENERIC_QNAME_RE=/^(?:esito|risultato|titolo(?:\s+\S+)?|fluorescenza(?:\s+\S+)?|mitogeno|nil|controllo\s+negativo)$/i;
+  const MATERIAL_TAIL_RE=/\s+(?:sangue\s+periferico|sangue\s+intero|siero|plasma|urine|liquor|immunofluorescenza|feia|elisa|clia|ecl|ifi|chemiluminescenza|pcr)\s*$/i;
+  function examHeaderBefore(doc,sourceLine){
+    const text=String(doc.extractedText||'');const sl=String(sourceLine||'').trim();if(!text||sl.length<4)return '';
+    const i=text.indexOf(sl);if(i<0)return '';
+    const lines=text.slice(Math.max(0,i-1500),i).split(/\n/).map(x=>x.trim()).filter(Boolean).reverse().slice(0,8);
+    for(const l of lines){
+      if(/^esame\b.*\b(?:esito|metodo|materiale|unit)/i.test(l)||/^=== PAGINA/.test(l))return '';
+      if(/^[-•]/.test(l)||GENERIC_QNAME_RE.test(l.split(/\s+/)[0])||/negativ|positiv|assent|present|mutat|\d+[.,]\d+|cut-?off|[<>]|\d+\s*:\s*\d+/i.test(l))continue;
+      let h=l.split(/\s+-\s+(?=[A-Za-z]{4,}\s+di\b|test\b)/i)[0];for(let k=0;k<3;k++)h=h.replace(MATERIAL_TAIL_RE,'');
+      h=h.replace(/\s+/g,' ').trim();if(h.length>=3&&h.length<=60&&/[a-z]{2}/i.test(h))return h;return '';
+    }
+    return '';
+  }
+  function genericNumericNames(doc){
+    for(const v of doc.labValues||[]){if(!v||v.editedByUser||!/^(?:mitogeno|nil|titolo|esito)$/i.test(String(v.parameterName||'').trim()))continue;
+      const hd=examHeaderBefore(doc,v.sourceLine);if(hd){v.parameterName=`${hd}: ${String(v.parameterName).trim().toLowerCase()}`;v.test=v.parameterName;v.parameterId='custom_'+v.parameterName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'');}}
+  }
+  function normalizeQualitative(doc){
+    genericNumericNames(doc);
+    const rows=Array.isArray(doc.qualitativeResults)?doc.qualitativeResults:[];if(!rows.length)return;
+    const tech=Array.isArray(doc.technicalReviewRows)?doc.technicalReviewRows:[];const out=[];
+    for(const q0 of rows){
+      if(!q0||q0.editedByUser||q0.qualNormalized){out.push(q0);continue;}
+      const q={...q0};let name=String(q.test||q.parameterName||q.name||'').replace(/^[\s.\-:*’'·•]+/,'').replace(/^\(\w\)\s*/,'').replace(/\s+/g,' ').trim();
+      if(!name||PROSE_QUAL_RE.test(name)||PROSE_QUAL_RE.test(String(q.result||''))||METHOD_ONLY_RE.test(String(q.result||'').trim())&&!/inferiore al lim/i.test(name)||/^[a-zà-ù]/.test(name)&&name.split(' ').length>=3&&!/^(?:titolo|fluorescenza|ricerca|esito|anti)/i.test(name)){tech.push({...q0,reviewReason:'Testo descrittivo del referto, non un esame'});continue;}
+      // metodi, tecniche e materiali nel nome non cambiano l'esame
+      const nameBeforeStrip=name;
+      name=name.split(/\s+\.\s+/)[0].replace(/\s+non\s+conformit[aà].*$/i,'').replace(/\((?:met\.?|metodo)[^)]*\)/ig,' ').replace(/\s+(?:real[- ]?time\s+pcr|rt[- ]?pcr|pcr\s+real[- ]?time)\b/ig,'').replace(/\s+(?:immunoturbidimetrico|immunofluorescenza|elettrochemiluminescenza|colorimetrico|clia|icma|feia|cap)\b/ig,'').replace(/\s+/g,' ').trim();
+      if(/^(?:titolo|fluorescenza|risultato|esito|ricerca)$/i.test(name)||name.length<3)name=nameBeforeStrip;
+      // parole ripetute nel nome ("Nitriti Nitriti", "Commenti: Commenti")
+      name=name.replace(/^(.+?):?\s+\1:?$/i,'$1');
+      // "inferiore al limite di sensibilita' del metodo" finito nel nome
+      const lim=name.match(/^(.*?)\s*(inferiore al lim(?:ite)?\.?\s*di sens.*)$/i);
+      let result=String(q.result||'').replace(MATERIAL_RE,'').replace(MATERIAL_RE,'').trim();
+      let reference=String(q.reference||'').trim();
+      if(lim&&lim[1]){name=lim[1].trim();result=`${lim[2]} ${result}`.replace(/\s+/g,' ').replace(/lim\.\s*di sens\.?/i,'limite di sensibilità').trim();q.status='nei limiti';}
+      // "Colore Giallo" + "paglierino": il colore e' tutto il risultato
+      const col=name.match(/^colore\s+(giallo|incolore|ambra|ambrato|rosso|arancio|scuro)$/i);
+      if(col){name='Colore';const r=result.split(/\s+/);result=`${col[1]} ${r[0]||''}`.trim();if(!reference&&r.length===2&&r[0].toLowerCase()===r[1].toLowerCase())reference=r[1];}
+      // l'ultima parola del nome e' in realta' il risultato ("Nitriti Presenti" + "Assenti")
+      const m=name.match(/^(.+?)\s+((?:legg\.?\s*)?\S+)$/i);
+      if(m&&QUAL_WORD_RE.test(m[2])&&m[1].length>=3){const word=m[2];name=m[1];if(result&&result.toLowerCase()!==word.toLowerCase()&&!reference)reference=result;result=word;}
+      // risultato e riferimento letti attaccati ("assenti assenti", "negativo negativo")
+      const parts=result.split(/\s+/);
+      if(parts.length===2&&parts[0].toLowerCase()===parts[1].toLowerCase()){result=parts[0];if(!reference)reference=parts[1];}
+      else if(parts.length>=2&&qualFamily(parts[0])&&qualFamily(parts[parts.length-1])&&parts.length<=3){if(!reference)reference=parts.slice(1).join(' ');result=parts[0];}
+      const urineName=URINE_STRIP_NAMES[name.toLowerCase()];
+      const key=QUAL_ALIAS[name.toLowerCase()];if(key)name=key;else name=cap(name);
+      if(urineName&&(qualFamily(result.split(/\s+/)[0])||q.fromNumeric||/urin|sediment/i.test(`${q.labSection||''} ${q.sourceLine||''}`)))name=urineName;
+      // aspetto: "Opalescente limpido" = risultato + riferimento attaccati
+      if(name==='Aspetto'){const r=result.split(/\s+/);if(r.length===2&&/^limpid[oa]$/i.test(r[1])&&!/^limpid[oa]$/i.test(r[0])){result=r[0];if(!reference)reference=r[1];}}
+      // colore: "Incolore paglierino" = risultato + riferimento attaccati
+      if(name==='Colore'){const cm=result.match(/^(incolore|giallo\s+scuro|ambrat[oa]|arancio|rossastr[oa]|marrone)\s+paglierino$/i);if(cm){result=cm[1];if(!reference)reference='Giallo paglierino';q.status='alterato';}}
+      result=cap(result).replace(/\s*#\s*$/,'');
+      const fr=qualFamily(result),ff=qualFamily(reference);
+      if(fr==='neg'&&(!reference||ff==='neg'))q.status='nei limiti';
+      else if(fr==='pos'&&ff==='neg')q.status='alterato';
+      else if(fr==='neg'&&ff==='pos')q.status='alterato';
+      else if(reference&&result&&result.toLowerCase()===reference.toLowerCase())q.status='nei limiti';
+      else if(name==='Aspetto'&&/limpid/i.test(reference)&&/torbid|opalescen/i.test(result))q.status='alterato';
+      else if(name==='Aspetto'&&/^limpid[oa]$/i.test(result))q.status='nei limiti';
+      else if(name==='Colore'&&/paglierin|giallo chiaro/i.test(result)&&!/scuro|rosso|ambra|marrone/i.test(result))q.status='nei limiti';
+      // esiti che descrivono il campione (non consegnato, emolizzato, annullato): non sono un risultato
+      if(/non\s+consegnat|annullat|emolizzat|non\s+calcolabil|non\s+disponibil|non\s+eseguibil|insufficiente\s+per/i.test(`${result} ${name}`))q.preAnalytic=true;
+      // intestazione generica ("Risultato", "Esito") subito dopo un esame il cui "risultato" e' in realta' il seguito del nome
+      if(/^(?:risultato|esito)$/i.test(name)&&out.length){const prev=out[out.length-1];if(prev&&!prev.editedByUser&&qualFamily(prev.result)===''&&!prev.preAnalytic&&String(prev.test||'').length>10){name=`${prev.test} ${prev.result}`.replace(/\s+di$/i,'').trim();out.pop();}}
+      // nome generico ("Esito", "Titolo", "Fluorescenza", "Mitogeno"): prende il nome dell'esame scritto sopra
+      if(GENERIC_QNAME_RE.test(name)){const hd=examHeaderBefore(doc,q.sourceLine);if(hd){const nm=name.replace(MATERIAL_TAIL_RE,'');name=`${hd}: ${nm.charAt(0).toLowerCase()+nm.slice(1)}`;}}
+      {const t=String(q.sourceLine||'').match(/<\s*1\s*\/\s*(\d+)/);if(t&&/^<\s*1$/.test(reference))reference=`< 1/${t[1]}`;}
+      // riferimento non scritto nel referto: si mostra come "atteso"
+      if(reference&&q.sourceLine&&!q.fromNumeric){const stem=String(reference).toLowerCase().split(/\s+/)[0].slice(0,5);const rstem=String(result).toLowerCase().split(/\s+/)[0].slice(0,5);
+        const occ=(String(q.sourceLine).toLowerCase().match(new RegExp(stem.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'g'))||[]).length;
+        if(occ<(stem===rstem?2:1))q.referenceExpected=true;}
+      // anticorpi protettivi: "negativo" vuol dire non protetto, non "nei limiti"
+      if(/anti[\s-]*hbs(?:ag)?\b|anti[\s-]*hav|tossina\s+tetanica|anti[\s-]*rosolia|anti[\s-]*morbillo/i.test(name)&&q.referenceExpected){q.status='';reference='';}
+      q.test=name;q.result=result;if(reference)q.reference=q.referenceExpected?`${cap(reference)} (atteso)`:cap(reference);else q.reference='';q.resultFamily=fr||'altro';q.qualNormalized=true;
+      out.push(q);
+    }
+    doc.qualitativeResults=out;doc.technicalReviewRows=tech;
   }
 
   // Pagina del file originale da cui viene ogni valore: serve a ritrovarlo per verificarlo.
@@ -6533,7 +6892,16 @@ const HealthExtractors = (() => {
         const numRe=/\d+(?:[.,]\d+)?/g;
         const hasWord=l=>words.some(w=>new RegExp(`(?:^|[^a-zà-ù])${w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}`).test(l));
         const hit=ntexts.filter(x=>x.lines.some(l=>hasWord(l)&&(l.match(numRe)||[]).some(n=>forms.has(n))));
-        if(hit.length){v.pageNumber=hit[0].n;v.pageNumberGuessed=true;if(hit.length>1)v.pageCandidates=hit.slice(0,12).map(x=>x.n);continue;}
+        // riga della pagina in cui il valore e' il primo numero dopo il nome dell'esame
+        const strict=l=>words.some(w=>{const m=l.match(new RegExp(`(?:^|[^a-zà-ù])${w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')}[a-zà-ù]*`));if(!m)return false;const rest=l.slice(m.index+m[0].length);
+          const pctName=/%|pct|percentual/i.test(String(v.parameterName||'')+String(v.parameterId||''));
+          if(/^\s*(?:ratio|rapporto|ionizzat|lone|ione|tone|ldl|hdl|libero|urinari)/.test(rest)||(!pctName&&/^\s*%/.test(rest)))return false;const nm=rest.match(/\d+(?:[.,]\d+)?/);if(!nm)return false;
+          // tra il nome e il valore non ci devono essere altre parole (colonne fuse dall'OCR)
+          if(!/^(?:[\s.:,*()\/\[\]#%'‘-]|\b(?:totale|sierica|serica|ematica|plasmatica|siero|plasma|s|p|hs)\b)*$/i.test(rest.slice(0,nm.index).replace(/\([^)]{1,14}\)/g,' ')))return false;return forms.has(nm[0]);});
+        if(hit.length){v.pageNumber=hit[0].n;v.pageNumberGuessed=true;if(hit.length>1)v.pageCandidates=hit.slice(0,12).map(x=>x.n);
+          const sl=[];for(const x of hit)for(const l of x.lines)if(strict(l))sl.push({n:x.n,l});
+          if(sl.length){v.pageLineMatch=sl[0].l;v.pageNumber=sl[0].n;}
+          continue;}
       }
       if(single)v.pageNumber=single;
     }
@@ -6616,6 +6984,12 @@ const HealthExtractors = (() => {
       const inPair=new RegExp('(?:^|[^\\d.])\\d+(?:\\.\\d+)?\\s*[-–]\\s*\\d+(?:\\.\\d+)?').test(line)&&(()=>{const m=line.match(/(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)/);return !!m&&(Number(m[1])===Number(v.value)||Number(m[2])===Number(v.value));})();
       if(inPair&&all===1)f.push({code:'solo_riferimento',text:`Il numero letto (${fmtN(v.value)}) è il limite dell'intervallo di riferimento: il risultato potrebbe non essere stato letto`});
     }
+    if(v.unverifiable)f.push({code:'non_verificabile',text:'Valore non verificabile: la riga del referto da cui viene non è più disponibile. Rileggere il documento per recuperarla'});
+    if(v.outOfScale)f.push({code:'fuori_scala',text:`Valore impossibile per questo esame (${fmtN(v.value)} ${v.unit||''}): quasi certamente un errore di lettura`});
+    if(v.identityMismatch)f.push({code:'identita',text:`Esame non riconosciuto con certezza: ${v.identityMismatch}`});
+    if(v.unitUnreadable)f.push({code:'unita_illeggibile',text:`Unità di misura illeggibile («${v.unit}»)`});
+    if(v.labMarkConflict)f.push({code:'segno',text:`Il laboratorio ha messo il simbolo «${v.labMarkConflict}» accanto al valore, che non corrisponde allo stato calcolato`});
+    if(v.referenceDropped)f.push({code:'rif_scartato',text:v.referenceDropped==='orario'?'Il riferimento letto era un orario ed è stato scartato':'Il riferimento letto era una fascia di interpretazione (rischio, diabete, desiderabile) e non quello del laboratorio'});
     if(v.readingConflict)f.push({code:'doppia',text:`Le due letture del referto non coincidono su questa riga: «${v.readingConflict.a}» oppure «${v.readingConflict.b}»`});
     if(v.crossCheck)f.push({code:v.crossCheck.code,text:v.crossCheck.text});
     if(v.sampleDateUncertain)f.push({code:'data',text:`Data del prelievo incerta (${v.sampleDateReason||'non trovata'})`});
@@ -6633,7 +7007,9 @@ const HealthExtractors = (() => {
       if(!r){const sl=x=>String(x||'').replace(/\s+/g,' ').trim().toLowerCase();
         r=Object.values(reviews).find(x=>x&&x.status==='confermato'&&x.parameterId&&String(x.parameterId)===String(v.parameterId||'')&&Number.isFinite(Number(x.shownValue))&&Math.abs(Number(x.shownValue)-Number(v.value))<1e-9&&((x.sourceLine&&sl(x.sourceLine)===sl(v.sourceLine))||(String(x.sampleDate||'')===String(v.sampleDate||'')&&String(x.sampleTime||'')===String(v.sampleTime||''))));}
       if(r&&(r.status==='confermato'||r.status==='corretto')){v.needsReview=false;v.reviewConfirmedAt=r.at||'';v.reviewStatus=r.status;}
-      else v.needsReview=true;
+      else{v.needsReview=true;
+        // valore dubbio: finche' non e' confermato lo stato non si giudica
+        if(flags.some(f=>['fuori_scala','identita','lontano','salto','solo_riferimento','doppia','non_verificabile'].includes(f.code))&&v.status!=='da verificare'){v.statusBeforeReview=v.status;v.status='da verificare';}}
     });
   }
   H.reviewFlagsOf=reviewFlagsOf;H.valueReviewKey=valueKey;
