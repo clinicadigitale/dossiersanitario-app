@@ -524,8 +524,38 @@ const HealthCharts = (() => {
   const pctToMmol=v=>Math.round((Number(v)-2.152)/0.09148);
   const mmolToPct=v=>Math.round((0.09148*Number(v)+2.152)*10)/10;
   const UNIT_CONVERSIONS={[HBA1C_ID]:{'%':{'mmol/mol':pctToMmol},'mmol/mol':{'%':mmolToPct}}};
+  // Chiave dell'esame: nomi diversi dello stesso esame danno la stessa chiave
+  // (ordine delle parole, metodo, materiale, "ricerca", "quantitativo/qualitativo" non contano).
+  const EXAM_SYNONYMS=[
+    [/virus\s+epatite\s+b\b.*\b(?:genoma|dna)\b|\bhbv\s*-?\s*dna\b/,'hbv dna'],
+    [/virus\s+epatite\s+c\b.*\b(?:genoma|rna)\b|\bhcv\s*-?\s*rna\b/,'hcv rna'],
+    [/^(?:hbsag|hbs\s*ag|antigene\s+(?:hbs|australia))\b/,'hbsag'],
+    [/^(?:ab\s+)?anti\s*-?\s*hbs(?:\s*ag)?\b|^hbsab\b/,'anti hbs'],
+    [/^(?:ab\s+)?anti\s*-?\s*hbc\b(?!.*igm)/,'anti hbc'],
+    [/^(?:ab\s+)?anti\s*-?\s*hcv\b/,'anti hcv'],
+    [/(?:helicobacter|h\s+pylori)\b.*\bantigen|\bantigen\w*\b.*(?:helicobacter|h\s+pylori)/,'helicobacter pylori antigene'],
+    [/\burinocoltura\b|\besame\s+colturale\s+(?:delle\s+)?urin|^(?:esito\s+)?esame\s+colturale$/,'urinocoltura'],
+    [/^proteina\s+c\s+reattiva\b|^pcr\s+(?:hs|ultrasensibile)?$/,'proteina c reattiva'],
+    [/^sangue\s+occulto\b/,'sangue occulto'],
+  ];
+  const EXAM_FILLER=new Set(['ricerca','tracciato','elettroforetico','esame','test','dosaggio','quantitativo','quantitativa','qualitativo','qualitativa','nelle','feci','sierico','sierica','siero','plasma','sangue','di','del','della','dei','delle','in','nel','su','e','met','metodo']);
+  function examKey(name=''){
+    const N=HealthExtractors.normalizeText||(x=>String(x).toLowerCase());
+    let s=N(String(name||'')).replace(/\((?!striscia)[^)]*\)/g,' ').replace(/[^a-z0-9% ]+/g,' ').replace(/\s+/g,' ').trim();
+    for(const [re,k] of EXAM_SYNONYMS)if(re.test(s))return k;
+    s=s.replace(GENERIC_METHOD_RE,' ');
+    const t=[...new Set(s.split(' ').filter(w=>w&&!EXAM_FILLER.has(w)))].sort();
+    return t.join(' ');
+  }
   function unifyParameters(rows=[]){
-    return rows.map(r=>HBA1C_SOURCE_IDS.has(r.parameterId)?{...r,sourceParameterId:r.parameterId,parameterId:HBA1C_ID,parameterName:HBA1C_NAME}:r);
+    const out=rows.map(r=>HBA1C_SOURCE_IDS.has(r.parameterId)?{...r,sourceParameterId:r.parameterId,parameterId:HBA1C_ID,parameterName:HBA1C_NAME}:r);
+    // stesso esame con nomi diversi: una sola serie (vince il nome con piu' rilevazioni, a pari merito quello del catalogo)
+    const byKey=new Map();
+    for(const r of out){const k=examKey(r.parameterName);if(!k)continue;if(!byKey.has(k))byKey.set(k,new Map());const m=byKey.get(k);const e=m.get(r.parameterId)||{id:r.parameterId,name:r.parameterName,n:0,units:new Set()};e.n++;e.units.add(r.unitKey||'');m.set(r.parameterId,e);}
+    const target=new Map();
+    // si uniscono solo serie con almeno un'unita' in comune (stesso esame misurato allo stesso modo)
+    for(const m of byKey.values()){if(m.size<2)continue;const best=[...m.values()].sort((a,b)=>b.n-a.n||(String(a.id).startsWith(GENERIC_PREFIX)?1:0)-(String(b.id).startsWith(GENERIC_PREFIX)?1:0))[0];for(const e of m.values())if(e.id!==best.id&&[...e.units].some(u=>best.units.has(u)))target.set(e.id,best);}
+    return out.map(r=>{const t=target.get(r.parameterId);return t?{...r,sourceParameterId:r.parameterId,parameterId:t.id,parameterName:t.name}:r;});
   }
   function convertRangeWith(range,fn,unitLabel){
     if(!range)return null;
@@ -613,7 +643,7 @@ const HealthCharts = (() => {
     const cleanDisplay=display.replace(/\s+(?:ICMA|CLIA|IFMA|HPLC|ECLIA|FEIA|CMIA|ELISA|Cap)\b/g,'').replace(/\s*%$/,'').replace(/\s+(?:siero|plasma|sangue|urine|feci)$/i,'').trim();
     return {key,name:cleanDisplay.charAt(0).toUpperCase()+cleanDisplay.slice(1)};
   }
-  const GENERIC_UNIT_EQUIV={'cellule/ul':['cellule/µl','cellule/µL'],'cellule/µl':['cellule/µl','cellule/µL'],'cell/µl':['cellule/µl','cellule/µL'],'/ul':['/µl','/µL'],'µg/l':['ng/ml','ng/mL'],'ug/l':['ng/ml','ng/mL'],'ng/ml':['ng/ml','ng/mL'],'ng/l':['pg/ml','pg/mL'],'pg/ml':['pg/ml','pg/mL'],'mg/l':['mg/l','mg/L'],'µg/ml':['mg/l','mg/L'],'mui/l':['mui/l','mUI/L'],'µui/ml':['mui/l','mUI/L'],'u/l':['u/l','U/L'],'ui/l':['u/l','U/L'],'mui/ml':['u/l','U/L'],'mm/h':['mm/h','mm/h'],'mm/ora':['mm/h','mm/h'],'mm/1h':['mm/h','mm/h']};
+  const GENERIC_UNIT_EQUIV={'eu/dl':['mg/dl','mg/dL'],'cellule/ul':['cellule/µl','cellule/µL'],'cellule/µl':['cellule/µl','cellule/µL'],'cell/µl':['cellule/µl','cellule/µL'],'/ul':['/µl','/µL'],'µg/l':['ng/ml','ng/mL'],'ug/l':['ng/ml','ng/mL'],'ng/ml':['ng/ml','ng/mL'],'ng/l':['pg/ml','pg/mL'],'pg/ml':['pg/ml','pg/mL'],'mg/l':['mg/l','mg/L'],'µg/ml':['mg/l','mg/L'],'mui/l':['mui/l','mUI/L'],'µui/ml':['mui/l','mUI/L'],'u/l':['u/l','U/L'],'ui/l':['u/l','U/L'],'mui/ml':['u/l','U/L'],'mm/h':['mm/h','mm/h'],'mm/ora':['mm/h','mm/h'],'mm/1h':['mm/h','mm/h']};
   function genericUnit(value={},raw={}){
     let u=String(value.unit||raw.unit||'').replace(/μ/g,'µ').replace(/\?(?=(?:g|l|mol)\b)/gi,'µ').trim();
     if(/^m\s*u\s*i\s*\/\s*ml\b|^mui\/ml\b/i.test(u))return {key:'mui/ml',label:'mUI/mL'};
@@ -1001,12 +1031,14 @@ const HealthCharts = (() => {
         if(d.complexClinicalContainer===true&&!q.sampleDate)continue;
         // il numero del campione e' una serie dello stesso esame, non un esame diverso
         const camp=name0.match(/^(.*?)[\s,.(-]*campione\s*(\d+)\)?\s*$/i);const name=camp?camp[1].trim():name0;
-        const id='qual:'+name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
-        if(!groups.has(id))groups.set(id,{id,name,rows:[],qualitative:true});
+        const ek=examKey(name)||name.toLowerCase();
+        const id='qual:'+ek.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'_').replace(/^_|_$/g,'');
+        if(!groups.has(id))groups.set(id,{id,name,examKey:ek,rows:[],qualitative:true,names:new Map()});
+        {const g=groups.get(id);g.names.set(name,(g.names.get(name)||0)+1);}
         groups.get(id).rows.push({parameterId:id,parameterName:name,sampleLabel:camp?`campione ${camp[2]}`:'',documentId:d.id,documentTitle:d.title||d.originalName||'',clinicalDate:date,sampleTime:q.sampleTime||'',result:String(q.result),reference:q.reference||'',status:q.status||'',family:q.resultFamily||'altro',pageNumber:q.pageNumber||0,pageTotal:Number(d.ocrProcessedPages||d.pageCount)||(Array.isArray(d.ocrPageData)?d.ocrPageData.length:0)||0,sourceLine:q.sourceLine||''});
       }
     }
-    return [...groups.values()].map(g=>({...g,count:g.rows.length,datedCount:g.rows.length})).sort((a,b)=>a.name.localeCompare(b.name,'it'));
+    return [...groups.values()].map(g=>{const name=[...g.names.entries()].sort((a,b)=>b[1]-a[1])[0][0];const {names,...rest}=g;return {...rest,name,count:g.rows.length,datedCount:g.rows.length};}).sort((a,b)=>a.name.localeCompare(b.name,'it'));
   }
   function qualitativeSvg(rows=[],opts={}){
     const valid=rows.filter(r=>r.clinicalDate).map(r=>({r,t:pointTime(r)})).sort((a,b)=>a.t-b.t);
@@ -1050,5 +1082,5 @@ const HealthCharts = (() => {
     return `<div class="chart-visual"><svg class="health-chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="${esc(opts.ariaLabel||'Grafico andamento temporale')}">${grid}${refLines}<line x1="${pad.l}" y1="${height-pad.b}" x2="${width-pad.r}" y2="${height-pad.b}" class="chart-axis"/>${drawn}${labels}<text x="${width/2}" y="${height-12}" text-anchor="middle" class="chart-axis-title">Data</text><text transform="translate(${axisGeometry.titleX} ${height/2}) rotate(-90)" text-anchor="middle" class="chart-axis-title chart-y-axis-title">${esc(opts.axisLabel||opts.unit||'Valore')}</text></svg></div><div class="monitor-chart-legend">${seriesLegend}${referenceLegend}</div>`;
   }
 
-  return {collect,groupParameters,seriesFor,svg,attachZoom,pointTime,collectQualitative,qualitativeSvg,timelineSvg,dateLabel,fmt,parseReference,referenceForSeries,plausibleParameterLabel,timeTicks:tickDates,timeTickLabel:tickLabel};
+  return {examKey,collect,groupParameters,seriesFor,svg,attachZoom,pointTime,collectQualitative,qualitativeSvg,timelineSvg,dateLabel,fmt,parseReference,referenceForSeries,plausibleParameterLabel,timeTicks:tickDates,timeTickLabel:tickLabel};
 })();

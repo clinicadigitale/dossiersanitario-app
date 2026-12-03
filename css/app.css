@@ -6745,3 +6745,5 @@ html,body{background:#eef4f9;color:#173956}
 
 /* valore sotto o sopra la soglia misurabile: punto vuoto */
 .chart-point.chart-point-censored circle{fill:var(--surface,#fff)!important;stroke-width:2px;stroke-dasharray:2 1.5}
+/* stesso esame: risultati a parole sotto ai valori numerici */
+.clinical-related-subhead{padding:10px 12px 4px;font-size:.78rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted,#667085);border-top:1px solid var(--border,#e4e7ec);margin-top:6px}

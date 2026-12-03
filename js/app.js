@@ -3481,13 +3481,21 @@ const App = (() => {
   function renderGraphs() {
     const rows=HealthCharts.collect(state.documents);
     const params=orderGraphParameters(HealthCharts.groupParameters(rows));
-    const qualParams=HealthCharts.collectQualitative?HealthCharts.collectQualitative(state.documents):[];
+    const qualAll=HealthCharts.collectQualitative?HealthCharts.collectQualitative(state.documents):[];
+    // stesso esame con valori numerici e risultati a parole: una sola voce, un solo grafico
+    const EK=n=>HealthCharts.examKey?HealthCharts.examKey(n):'';
+    const wordsFor=new Map();
+    {const byKey=new Map();for(const p of params){const k=EK(p.name);if(!k)continue;const cur=byKey.get(k);if(!cur||p.datedCount>cur.datedCount)byKey.set(k,p);}
+      for(const q of qualAll){const p=byKey.get(q.examKey||EK(q.name));if(p)wordsFor.set(p.id,q);}}
+    const mergedQual=new Map([...wordsFor.entries()].map(([pid,q])=>[q.id,pid]));
+    const qualParams=qualAll.filter(q=>!mergedQual.has(q.id));
+    if(mergedQual.has(String(state.graphParameterId||'')))state.graphParameterId=mergedQual.get(String(state.graphParameterId));
     const rememberedParameterId=String(state.graphParameterId||'');
     const rememberedUnitKey=String(state.graphUnitKey||'');
     const rememberedRowKey=String(state.graphSelectedRowKey||'');
     $('#viewContainer').innerHTML=`<section class="card clinical-graphs-shell">
       <div class="clinical-graphs-toolbar">
-        <div class="form-group"><label>Parametro clinico</label><select id="graphParameter" class="form-control"><option value="">Scegli il parametro desiderato</option>${qualParams.length?'<optgroup label="Esami con valore numerico">':''}${params.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} · ${p.datedCount} rilevazioni</option>`).join('')}${qualParams.length?`</optgroup><optgroup label="Esami con risultato a parole">${qualParams.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} · ${p.count} risultat${p.count===1?'o':'i'}</option>`).join('')}</optgroup>`:''}</select></div>
+        <div class="form-group"><label>Parametro clinico</label><select id="graphParameter" class="form-control"><option value="">Scegli il parametro desiderato</option>${qualParams.length?'<optgroup label="Esami con valore numerico">':''}${params.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} · ${p.datedCount} rilevazioni${wordsFor.has(p.id)?` e ${wordsFor.get(p.id).rows.length} a parole`:''}</option>`).join('')}${qualParams.length?`</optgroup><optgroup label="Esami con risultato a parole">${qualParams.map(p=>`<option value="${esc(p.id)}">${esc(p.name)} · ${p.count} risultat${p.count===1?'o':'i'}</option>`).join('')}</optgroup>`:''}</select></div>
         <div class="form-group hidden" id="graphUnitGroup"><label>Unità</label><select id="graphUnit" class="form-control"></select></div>
       </div>
       <div id="graphOutput" class="clinical-graphs-empty"><div class="modern-empty-state">${uiIconSvg('trend')}<h3>Scegli il parametro desiderato</h3><p>Il grafico e tutte le rilevazioni correlate compariranno qui.</p></div></div>
@@ -3526,14 +3534,18 @@ const App = (() => {
       const selectedPair=keyedSeries.find(x=>x.key===String(state.graphSelectedRowKey||''))||null;
       if(!selectedPair)state.graphSelectedRowKey='';
       const list=keyedSeries.map(({r,key})=>`<button type="button" class="clinical-related-row ${selectedPair?.key===key?'selected':''}" data-graph-row="${esc(key)}"><span>${formatDate(r.clinicalDate)}${r.sampleTime?` <small>${esc(r.sampleTime)}</small>`:''}</span><strong>${HealthCharts.fmt(r.value)} ${esc(r.unit)}${r.needsReview?`<small class="graph-review">da verificare${Number(r.pageNumber)>0?` · pag. ${esc([...new Set([Number(r.pageNumber),...(r.pageCandidates||[]).map(Number)].filter(n=>n>0))].sort((a,b)=>a-b).join(', '))}${Number(r.pageTotal)>1?` di ${esc(r.pageTotal)}`:''} del PDF`:''}</small>`:''}${r.convertedFrom?`<small class="graph-converted">convertito da ${HealthCharts.fmt(r.convertedFrom.value)} ${esc(r.convertedFrom.unit)}</small>`:''}</strong><span>${esc(HealthReport.visibleReference?.(r)||r.range?.raw||'Non rilevato')}</span><span class="badge ${esc(statusClass(r.status))}">${esc(r.status||'Non definito')}</span><b>›</b></button>`).join('');
+      const wq=wordsFor.get(pid);const wordSeries=wq?[...wq.rows].sort((a,b)=>(a.clinicalDate||'').localeCompare(b.clinicalDate||'')).map((r,i)=>({r:{...r,_gkey:'w-'+rowKey(r,i)},key:'w-'+rowKey(r,i)})):[];
+      const wordList=wordSeries.length?`<div class="clinical-related-subhead">Risultati a parole dello stesso esame</div>`+wordSeries.map(({r,key})=>`<button type="button" class="clinical-related-row" data-graph-row="${esc(key)}"><span>${formatDate(r.clinicalDate)}${r.sampleTime?` <small>${esc(r.sampleTime)}</small>`:''}</span><strong>${esc(r.result)}${Number(r.pageNumber)>0?`<small class="graph-converted">pag. ${esc(r.pageNumber)}${Number(r.pageTotal)>1?` di ${esc(r.pageTotal)}`:''} del PDF</small>`:''}</strong><span>${esc(r.reference||'Non indicato')}</span><span class="badge ${esc(statusClass(r.status))}">${esc(r.status||'Non definito')}</span><b>›</b></button>`).join(''):'';
+      const wordCard=wordSeries.length?`<section class="clinical-graph-card"><div class="clinical-graph-card-head"><div><span class="clinical-graph-icon">${uiIconSvg('trend')}</span><div><h3>Risultati a parole</h3><p>${wordSeries.length} risultat${wordSeries.length===1?'o':'i'} dello stesso esame scritti a parole</p></div></div></div><div class="chart-shell clinical-chart-compact" id="clinicalQualChart">${HealthCharts.qualitativeSvg(wordSeries.map(x=>x.r),{title:p?.name||''})}</div></section>`:'';
       $('#graphOutput').innerHTML=`<div class="clinical-graph-layout">
         <div class="clinical-graph-main">
-          <section class="clinical-graph-card"><div class="clinical-graph-card-head"><div><span class="clinical-graph-icon">${uiIconSvg('trend')}</span><div><h3>${esc(p?.name||'Parametro')}</h3><p>${series.length} rilevazioni valide${unit?` · ${esc(unit)}`:''}</p></div></div></div><div class="chart-shell clinical-chart-compact" id="clinicalZoomChart"></div></section>
+          <section class="clinical-graph-card"><div class="clinical-graph-card-head"><div><span class="clinical-graph-icon">${uiIconSvg('trend')}</span><div><h3>${esc(p?.name||'Parametro')}</h3><p>${series.length} rilevazioni valide${unit?` · ${esc(unit)}`:''}</p></div></div></div><div class="chart-shell clinical-chart-compact" id="clinicalZoomChart"></div></section>${wordCard}
           <div id="clinicalGraphDetail">${detailHtml(selectedPair?.r||null)}</div>
         </div>
-        <aside class="clinical-related-panel"><div class="clinical-related-head"><div><h3>Esami correlati</h3><p>Tutte le rilevazioni utilizzate per questo grafico.</p></div><span class="badge">${series.length}</span></div><div class="clinical-related-columns"><span>Data referto</span><span>Valore rilevato</span><span>Intervallo</span><span>Stato</span><span></span></div><div class="clinical-related-list">${list||'<div class="notice">Nessuna rilevazione disponibile.</div>'}</div></aside>
+        <aside class="clinical-related-panel"><div class="clinical-related-head"><div><h3>Esami correlati</h3><p>Tutte le rilevazioni utilizzate per questo grafico.</p></div><span class="badge">${series.length}</span></div><div class="clinical-related-columns"><span>Data referto</span><span>Valore rilevato</span><span>Intervallo</span><span>Stato</span><span></span></div><div class="clinical-related-list">${list||'<div class="notice">Nessuna rilevazione disponibile.</div>'}${wordList}</div></aside>
       </div>`;
-      const map=new Map(keyedSeries.map(x=>[x.key,x.r]));
+      const map=new Map([...keyedSeries,...wordSeries].map(x=>[x.key,x.r]));
+      $('#clinicalQualChart')?.addEventListener('click',e=>{const pt=e.target.closest('.chart-point');if(!pt)return;const btn=[...$$('[data-graph-row]',$('#graphOutput'))].find(b=>b.dataset.graphRow===pt.dataset.gkey);if(btn){btn.click();btn.scrollIntoView({block:'nearest',behavior:'smooth'});}});
       const zoomHost=$('#clinicalZoomChart');
       if(zoomHost){const zs=keyedSeries.map(({r,key})=>({...r,_gkey:key}));
         if(HealthCharts.attachZoom)HealthCharts.attachZoom(zoomHost,zs,{unit,onPointClick:key=>{const btn=[...$$('[data-graph-row]',$('#graphOutput'))].find(b=>b.dataset.graphRow===key);if(btn){btn.click();btn.scrollIntoView({block:'nearest',behavior:'smooth'});}}});

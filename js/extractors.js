@@ -6409,9 +6409,30 @@ const HealthExtractors = (() => {
   const URINE_CTX_RE=/\burin|sedimento|esame\s+chimico|\/campo\b/i;
   function catalogName(id){const p=(H.PARAMS||[]).find(x=>x.id===id);return p?p.name:'';}
   function setIdentity(v,id,name,why){v.identityFrom=v.identityFrom||{id:v.parameterId,name:v.parameterName};v.parameterId=id;v.parameterName=name;v.test=name;v.identityReason=why;}
+  // esami della striscia urinaria scritti senza "urinario": prendono il nome dell'esame delle urine
+  const STRIP_MARK_RE=/^(?:nitriti|peso\s+specifico|densit[aà](?:\s+relativa)?|esterasi\s+leucocitaria|ph|chetoni|corpi\s+chetonici|urobilinogeno)\b(?!\s+(?:ematic|sieric|plasmatic))/i;
+  const STRIP_IDS={'Glucosio urinario':'urine_glucose','Emoglobina urinaria':'urine_hemoglobin','Leucociti urinari':'urine_wbc'};
+  function urineStripNames(doc){
+    const all=[...(doc.labValues||[]),...(doc.qualitativeResults||[])];
+    if(!all.some(r=>STRIP_MARK_RE.test(String(r?.parameterName||r?.test||'').replace(/^[.\s]+/,'').trim())))return;
+    for(const v of doc.labValues||[]){
+      if(!v||v.editedByUser)continue;const base=String(v.parameterName||'').replace(/^[.\s]+/,'').trim().toLowerCase();const to=URINE_STRIP_NAMES[base];if(!to)continue;
+      const u=String(v.unit||'').trim().toLowerCase();if(u&&!/^(?:mg\s*\/\s*dl|mmol\s*\/\s*l|g\s*\/\s*l|eu\s*\/\s*dl|µmol\s*\/\s*l|umol\s*\/\s*l|\/\s*[µu]l|leu\s*\/\s*[µu]l|ery\s*\/\s*[µu]l|cell\w*\s*\/\s*[µu]l)$/.test(u))continue;
+      const val=Number(v.value);const ln=`${v.sourceLine||''} ${v.range?.raw||''}`;let ref=refNumbers(String(v.range?.raw||''));{const lt=String(v.range?.raw||'').match(/^\s*(?:[<≤]|fino\s+a)\s*(\d+(?:[.,]\d+)?)/i);if(!ref&&lt)ref={lo:0,hi:Number(lt[1].replace(',','.'))};}
+      const sure=/^(?:chetoni|corpi chetonici|urobilinogeno|nitriti|esterasi leucocitaria)$/.test(base);
+      const looks=val===0||/assent|negativ|tracce/i.test(ln)||(ref&&ref.hi<=30&&/^(?:proteine|albumina|glucosio|bilirubina|emoglobina|sangue)$/.test(base)&&val<=1000&&!/totale|diretta|indiretta/i.test(ln));
+      if(!sure&&!looks)continue;
+      v.parameterName=to;v.parameterId=STRIP_IDS[to]||('custom_'+to.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,''));v.identityReason=v.identityReason||'esame della striscia urinaria';
+    }
+  }
   function identityPass(doc){
+    urineStripNames(doc);
     for(const v of doc.labValues||[]){
       if(!v||v.editedByUser)continue;
+      if(!String(v.unit||'').trim()&&v.rawValue!=null){const ln=lineOf(v);const rv=String(v.rawValue).trim();const i=rv?ln.indexOf(rv):-1;
+        if(i>=0){const tok=(ln.slice(i+rv.length).replace(/^[\s*>H<]+/,'').match(/^[a-zµ%][a-zµ%\/\d.^]*/i)||[''])[0].replace(/\.$/,'');
+          const u=unitTokenNorm(tok)||(/^(?:u|ui|mu|mui|ku|iu)\/(?:l|ml)$|^[mnpµu]?(?:g|mol|eq)\/(?:d?l|ml)$/i.test(tok)?tok:'');
+          if(u){v.unit=u;v.unitRepairedFrom='(vuota)';v.unitRepairCertain=true;}}}
       const id=String(v.parameterId||''),val=Number(v.value),dim=unitDim(v.unit)||unitDim(unitTokenNorm(v.unit));
       const line=String(v.sourceLine||''),ctx=`${line} ${v.labSection||''}`;const ref=refNumbers(String(v.range?.raw||''));
       const nm=String(v.parameterName||'').toLowerCase();
@@ -6806,8 +6827,22 @@ const HealthExtractors = (() => {
     for(const v of doc.labValues||[]){if(!v||v.editedByUser||!/^(?:mitogeno|nil|titolo|esito)$/i.test(String(v.parameterName||'').trim()))continue;
       const hd=examHeaderBefore(doc,v.sourceLine);if(hd){v.parameterName=`${hd}: ${String(v.parameterName).trim().toLowerCase()}`;v.test=v.parameterName;v.parameterId='custom_'+v.parameterName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'');}}
   }
+  // riga secondaria ("- Carica virale 21 UI/mL") sotto un esame: prende il nome dell'esame della riga sopra
+  function subRowNames(doc){
+    const text=String(doc.extractedText||'');if(!text)return;
+    const named=[...(doc.labValues||[]),...(doc.qualitativeResults||[])].filter(r=>r&&String(r.sourceLine||'').trim().length>6);
+    for(const v of doc.labValues||[]){
+      if(!v||v.editedByUser)continue;const sl=String(v.sourceLine||'').trim();if(!/^[-•]\s*/.test(sl))continue;
+      if(!/^(?:carica\s+virale|quantificazione|valore|indice|titolo|copie)\b/i.test(String(v.parameterName||'').trim()))continue;
+      const i=text.indexOf(sl);if(i<0)continue;const prev=text.slice(Math.max(0,i-400),i).split(/\n/).map(x=>x.trim()).filter(Boolean).pop()||'';
+      const head=named.find(r=>r!==v&&String(r.sourceLine||'').trim()===prev);if(!head)continue;
+      let hn=String(head.test||head.parameterName||'').replace(/\s+(?:rt|real\s*-?\s*time)\s*pcr\b.*$/i,'').replace(/\s+(?:siero|plasma)$/i,'').trim();if(!hn)continue;
+      v.parameterName=`${hn}: ${String(v.parameterName).trim().toLowerCase()}`;v.test=v.parameterName;v.examGroup=hn;
+      v.parameterId='custom_'+v.parameterName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,'');
+    }
+  }
   function normalizeQualitative(doc){
-    genericNumericNames(doc);
+    genericNumericNames(doc);subRowNames(doc);
     const rows=Array.isArray(doc.qualitativeResults)?doc.qualitativeResults:[];if(!rows.length)return;
     const tech=Array.isArray(doc.technicalReviewRows)?doc.technicalReviewRows:[];const out=[];
     for(const q0 of rows){
@@ -6904,6 +6939,13 @@ const HealthExtractors = (() => {
           continue;}
       }
       if(single)v.pageNumber=single;
+    }
+    // riga perduta: un riferimento che non si ritrova accanto al valore sulla pagina non e' del referto
+    for(const v of doc.labValues||[]){
+      if(!v||v.editedByUser||!v.sourceLineLost||!v.range?.raw||v.referenceGeneric)continue;
+      const nums=String(v.range.raw).match(/\d+(?:[.,]\d+)?/g)||[];const pl=String(v.pageLineMatch||'');
+      if(nums.length&&nums.every(n=>pl.includes(n)||pl.includes(n.replace('.',','))||pl.includes(n.replace(',','.'))))continue;
+      v.referenceGeneric=true;v.range={...v.range,raw:`${v.range.raw} (generico)`};
     }
   }
 
