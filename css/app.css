@@ -6747,3 +6747,7 @@ html,body{background:#eef4f9;color:#173956}
 .chart-point.chart-point-censored circle{fill:var(--surface,#fff)!important;stroke-width:2px;stroke-dasharray:2 1.5}
 /* stesso esame: risultati a parole sotto ai valori numerici */
 .clinical-related-subhead{padding:10px 12px 4px;font-size:.78rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted,#667085);border-top:1px solid var(--border,#e4e7ec);margin-top:6px}
+
+/* Aiuto: titoli dei gruppi di argomenti */
+.help-continuous-text h3.help-group{margin:22px 0 8px;font-size:1rem;font-weight:800;color:var(--primary,#0f766e);border-bottom:1px solid var(--border,#e4e7ec);padding-bottom:4px}
+.help-continuous-text h3.help-group:first-child{margin-top:4px}
