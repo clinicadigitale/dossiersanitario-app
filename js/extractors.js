@@ -1600,6 +1600,36 @@ const HealthExtractors = (() => {
   return {PARAMS,normalizeText,normalizedCompact,parseItalianNumber,detectDates,detectDateFromFilename,isPlausibleClinicalIso,chooseClinicalDate,detectCategory,detectDoctor,detectFacility,detectPersonnel,detectDepartment,extractIdentifiers,extractQualitativeResults,getLogicalLines,profileEvidence,extractTableRows,structuredMeasurements,extractLabValues,estimateExtractionCompleteness,extractTherapies,extractExemptions,analyzeText,textFingerprint,jaccard,probableDuplicate,buildPageFingerprints,pageSimilarity,comparePageCollections,parameterMatches,parameterById,canonicalUnitKey,canonicalUnitDisplay,canonicalizeLabValue,canonicalizeLabValues,detectRange,statusFromRange,semanticRangeStatus,semanticQualitativeStatus,isReferenceContinuationName,isAdministrativeExamName,isContextualNonExamName,isInterpretationBandName,cleanReferenceText,normalizedExamKey,splitUnitReference,repairNumericLabValue,dedupeLabValues,repairQualitativeResults,repairLabDocumentData,cleanNarrativeFragment,extractEcgParameters,repairNarrativeDocumentData,TEST19_REPAIR_VERSION,TEST19_PANEL_ORDER,collapseAdjacentOcrDuplicates,test19FusedPanelInfo,test19IsThresholdOnlyRow,labSectionForValue,assignLabSections,dedupeExactAcrossSections,mergeEquivalentHba1c,validateLabRepairTransition};
 })();
 
+/* Date di nascita riconosciute dalla struttura: codice fiscale e intestazioni a tabella (etichetta sopra, valore sotto). */
+;(function birthDatesLayout(H){
+  'use strict';if(!H)return;
+  const OMO='LMNPQRSTUV',MONTHS='ABCDEHLMPRST';
+  const CF=/\b[A-Z]{6}[0-9LMNPQRSTUV]{2}[ABCDEHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]\b/g;
+  const LABEL=/\b(?:data\s+(?:di\s+)?nascita|nat[oa]\s+il|dob)\b/i;
+  const DATE=/\b(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})\b/g;
+  const digit=c=>OMO.includes(c)?String(OMO.indexOf(c)):c;
+  const iso=(d,m,y)=>{const dt=new Date(Date.UTC(+y,+m-1,+d));return dt.getUTCFullYear()===+y&&dt.getUTCMonth()===+m-1&&dt.getUTCDate()===+d?`${y}-${String(m).padStart(2,'0')}-${String(d).padStart(2,'0')}`:'';};
+  function fromTaxCode(code=''){
+    const out=[],c=String(code||'').toUpperCase().trim();if(!/^[A-Z]{6}[0-9LMNPQRSTUV]{2}[ABCDEHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]$/.test(c))return out;
+    const yy=c.slice(6,8).split('').map(digit).join(''),dd=Number(c.slice(9,11).split('').map(digit).join('')),month=MONTHS.indexOf(c[8])+1,day=dd>40?dd-40:dd;
+    for(const century of ['19','20']){const x=iso(day,month,century+yy);if(x)out.push(x);}return out;
+  }
+  function birthDatesFromLayout(text='',profile={}){
+    const out=new Set(),src=String(text||'');
+    for(const code of src.toUpperCase().match(CF)||[])for(const x of fromTaxCode(code))out.add(x);
+    if(profile?.birthDate)out.add(String(profile.birthDate));
+    if(profile?.taxCode)for(const x of fromTaxCode(profile.taxCode))out.add(x);
+    const lines=src.split(/\r?\n/).filter(l=>l.trim());
+    for(let i=0;i<lines.length-1;i++){
+      if(!LABEL.test(lines[i])||/\b(?:19|20)\d{2}\b/.test(lines[i]))continue;
+      if(/\b(?:data|il|del|ore|alle|redatt[oa]|referto|refertat[oa]|prelievo|accettazione|stampat[oa]|firmat[oa]|eseguit[oa])\b/i.test(lines[i+1]))continue;
+      const found=[...lines[i+1].matchAll(DATE)];if(found.length===1){const x=iso(found[0][1],found[0][2],found[0][3]);if(x)out.add(x);}
+    }
+    return out;
+  }
+  H.birthDatesFromLayout=birthDatesFromLayout;
+})(HealthExtractors);
+
 // TEST 20 - validatore clinico centrale unico per archivio esistente e importazioni future.
 ;(function(H){
   'use strict';
@@ -4307,7 +4337,7 @@ const HealthExtractors = (() => {
     return pages>20&&/(?:data\s+(?:di\s+)?ricovero|data\s+dimissione|data\s+chiusura\s+cartella|scheda\s+nosologica|assistenza\s+infermieristica|diario\s+clinico|degenza)/.test(source);
   }
   function explicitBirthDates(text=''){
-    const out=new Set();const re=new RegExp(`(?:data\\s+(?:di\\s+)?nascita|nato\\/?a?|dob)\\s*[:\\-]?\\s*${DATE}`,'gi');let m;while((m=re.exec(String(text||'')))){const iso=dateIso(m[1],m[2],m[3]);if(iso)out.add(iso);}return out;
+    const out=new Set(HealthExtractors.birthDatesFromLayout(text));const re=new RegExp(`(?:data\\s+(?:di\\s+)?nascita|nato\\/?a?|dob)\\s*[:\\-]?\\s*${DATE}`,'gi');let m;while((m=re.exec(String(text||'')))){const iso=dateIso(m[1],m[2],m[3]);if(iso)out.add(iso);}return out;
   }
   function labeledDate(text='',labels=[]){
     for(const label of labels){const re=new RegExp(`${label}[^\\d]{0,24}${DATE}`,'i'),m=String(text||'').match(re);if(m){const iso=dateIso(m[1],m[2],m[3]);if(iso)return iso;}}return'';
@@ -4334,7 +4364,7 @@ const HealthExtractors = (() => {
     document.reportSections=merged;document.pdfFields=merged.map(s=>({label:s.title,value:s.text,include:true}));document.reconstructedText=merged.map(s=>`${s.title}\n${s.text}`).join('\n\n');document.narrativeClinicalSource=merged.map(s=>s.text).join('\n');document.narrativeNeedsReview=Boolean(document.narrativeSourcePresent&&!merged.length);return document;
   }
   function normalizeDocument(document={},original={},profile={}){
-    const raw=sourceText({...original,...document}),births=explicitBirthDates(raw);if(profile?.birthDate)births.add(String(profile.birthDate));
+    const raw=sourceText({...original,...document}),births=explicitBirthDates(raw);for(const x of HealthExtractors.birthDatesFromLayout('',profile))births.add(x);
     const isRecord=clinicalRecord({...original,...document});
     if(isRecord){
       const admission=labeledDate(raw,['data\\s+(?:di\\s+)?ricovero','data\\s+(?:di\\s+)?ammissione','data\\s+(?:di\\s+)?ingresso','ricover[oa]\\s+(?:il|dal)']);
@@ -4447,7 +4477,7 @@ const HealthExtractors = (() => {
   function dmy602(iso=''){const m=String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})$/);return m?`${m[3]}/${m[2]}/${m[1]}`:'';}
   const DATE_FUZZY_602='(0?[1-9]|[12]\\d|3[01])[^0-9]{0,5}(0?[1-9]|1[0-2])[^0-9]{0,5}((?:19|20)\\d{2})';
   function birthDates602(text='',profile={}){
-    const out=new Set();if(profile?.birthDate)out.add(String(profile.birthDate));
+    const out=new Set(HealthExtractors.birthDatesFromLayout(text,profile));
     const re=new RegExp(`(?:data\\s+(?:di\\s+)?nascita|nato\\/?a?|dob)[^0-9]{0,24}${DATE_FUZZY_602}`,'gi');let m;
     while((m=re.exec(String(text||'')))){const iso=isoDate602(m[1],m[2],m[3]);if(iso)out.add(iso);}
     return out;
@@ -5565,7 +5595,7 @@ const HealthExtractors = (() => {
     const old=collapse(doc.documentKind||doc.category||'Documento sanitario');return{label:old||'Documento sanitario',category:doc.category||'Documento sanitario',mode:doc.documentMode||'narrative',specialization:doc.specialization||'',source:'classificazione precedente',confidence:Number(doc.documentTypeConfidence||60)};
   }
   function iso(d,m,y){const yy=Number(y),mm=Number(m),dd=Number(d),dt=new Date(Date.UTC(yy,mm-1,dd));if(yy<1900||yy>2100||dt.getUTCFullYear()!==yy||dt.getUTCMonth()!==mm-1||dt.getUTCDate()!==dd)return'';return`${yy}-${String(mm).padStart(2,'0')}-${String(dd).padStart(2,'0')}`;}
-  function birthDates(raw=''){const out=new Set(),re=/(?:data\s+(?:di\s+)?nascita|nato\/?a?\s+(?:a\s+[^\n]{0,40}\s+)?(?:il\s*)?)[^\d]{0,20}(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/gi;let m;while((m=re.exec(raw))){const x=iso(m[1],m[2],m[3]);if(x)out.add(x);}return out;}
+  function birthDates(raw=''){const out=new Set(HealthExtractors.birthDatesFromLayout(raw)),re=/(?:data\s+(?:di\s+)?nascita|nato\/?a?\s+(?:a\s+[^\n]{0,40}\s+)?(?:il\s*)?)[^\d]{0,20}(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/gi;let m;while((m=re.exec(raw))){const x=iso(m[1],m[2],m[3]);if(x)out.add(x);}return out;}
   function explicitDate(raw='',current=''){const births=birthDates(raw),head=String(raw||'').slice(0,18000),patterns=[/(?:data\s+(?:e\s+ora\s+)?referto|data\s+(?:dell['’]?|di\s+)?esame|data\s+visita|visita\s+del|referto\s+completato\s*:?)\s*[^\d]{0,20}(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/i,/(?:data\s+(?:di\s+)?accettazione)\s*:?\s*(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/i];for(const re of patterns){const m=head.match(re);if(m){const x=iso(m[1],m[2],m[3]);if(x&&!births.has(x))return x;}}return current&&!births.has(current)?current:'';}
   function titleFor(label,date=''){if(/^\d{4}-\d{2}-\d{2}$/.test(date)){const[y,m,d]=date.split('-');return`${label} del ${d}/${m}/${y}`;}return label;}
   function applyIdentity(doc,raw,complex){const id=identity(raw,doc,complex);doc.documentKind=id.label;doc.category=id.category;doc.documentMode=id.mode;if(id.specialization){doc.specialization=id.specialization;doc.department=id.specialization;}if(!complex){const date=explicitDate(raw,doc.clinicalDate||'');if(date)doc.clinicalDate=date;doc.title=titleFor(id.label,doc.clinicalDate||'');}doc.documentTypeVersion=VERSION;doc.documentTypeSource=id.source;doc.documentTypeConfidence=id.confidence;return doc;}
@@ -5652,7 +5682,7 @@ const HealthExtractors = (() => {
   function unknownProviderSpecialty(line=''){const m=String(line||'').trim().match(/\b(?:medico\s+chirurgo\s+)?specialista\s+in\s+(.{3,90})$/i);if(!m)return'';let phrase=m[1].split(/\b(?:tel\.?|telefono|studio|abit\.?|riceve|fax|e-?mail)\b/i)[0];phrase=displayClinicalPhrase(phrase,70);return phrase.length>=4&&((phrase.match(/[A-Za-zÀ-ÖØ-öø-ÿ]+/g)||[]).length<=7)?phrase:'';}
   function unknownExamFromLine(line=''){const m=String(line||'').trim().match(/\btipo\s+esame\s*[:\-]\s*(.{3,100})$/i);if(!m)return'';const phrase=displayClinicalPhrase(m[1],85);return phrase&&!/\b(?:non indicat|nessun|n\/?a)\b/i.test(fold(phrase))?phrase:'';}
   function iso(d,m,y){const yy=Number(y),mm=Number(m),dd=Number(d),dt=new Date(Date.UTC(yy,mm-1,dd));if(yy<1900||yy>2100||dt.getUTCFullYear()!==yy||dt.getUTCMonth()!==mm-1||dt.getUTCDate()!==dd)return'';return`${yy}-${String(mm).padStart(2,'0')}-${String(dd).padStart(2,'0')}`;}
-  function birthDates(raw=''){const out=new Set(),re=/(?:data\s+(?:di\s+)?nascita|nascita|nato\/?a?)\s*[:\-]?[^\d\n]{0,35}(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/gi;let m;while((m=re.exec(raw))){const x=iso(m[1],m[2],m[3]);if(x)out.add(x);}return out;}
+  function birthDates(raw=''){const out=new Set(HealthExtractors.birthDatesFromLayout(raw)),re=/(?:data\s+(?:di\s+)?nascita|nascita|nato\/?a?)\s*[:\-]?[^\d\n]{0,35}(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/gi;let m;while((m=re.exec(raw))){const x=iso(m[1],m[2],m[3]);if(x)out.add(x);}return out;}
   function explicitDate(raw='',current=''){const births=birthDates(raw),head=String(raw||'').slice(0,22000),patterns=[/\bdata\s+visita\s*[:\-]?\s*(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/i,/\bvisita\s+del\s+(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/i,/\bdata\s+(?:dell['’]?|di\s+)?esame\s*[:\-]?\s*(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/i,/\bdata\s+ref\.?\s*[:\-]?\s*(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/i,/\bdata\s+(?:e\s+ora\s+)?(?:del\s+)?referto\s*[:\-]?\s*(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/i,/\bdata\s+(?:di\s+)?accettazione\s*[:\-]?\s*(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/i,/\brefertazione\s+di\s*[:\-]?[^\d\n]{0,30}(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})/i];for(const re of patterns){const m=head.match(re);if(m){const x=iso(m[1],m[2],m[3]);if(x&&!births.has(x))return x;}}return current&&!births.has(current)?current:'';}
   function dateFromLine(line=''){const m=String(line).match(/(?<!\d)(0?[1-9]|[12]\d|3[01])[\/.\-](0?[1-9]|1[0-2])[\/.\-]((?:19|20)\d{2})(?!\d)/);return m?iso(m[1],m[2],m[3]):'';}
   function historicalVisit(line=''){const n=fold(line);return /\b(?:ultima|precedente|pregressa|pregresso|recente)\s+visita\b/i.test(n)||/\b(?:durante|nel corso de)\b.{0,60}\b(?:ricovero|degenza)\b.{0,100}\b(?:visita|consulenza)\b/i.test(n)||/\b(?:ha|aveva)\s+(?:eseguito|effettuato|praticato)\b.{0,80}\bvisita\b/i.test(n);}

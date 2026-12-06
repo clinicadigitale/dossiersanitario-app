@@ -98,6 +98,48 @@ def iso_date(d: str, m: str, y: str) -> str | None:
         return None
 
 
+_CF_OMO = {c: str(i) for i, c in enumerate("LMNPQRSTUV")}
+_CF_MONTHS = {c: i + 1 for i, c in enumerate("ABCDEHLMPRST")}
+_CF_RE = re.compile(r"\b[A-Z]{6}[0-9LMNPQRSTUV]{2}[ABCDEHLMPRST][0-9LMNPQRSTUV]{2}[A-Z][0-9LMNPQRSTUV]{3}[A-Z]\b")
+_BIRTH_LABEL_RE = re.compile(r"\b(?:data\s+(?:di\s+)?nascita|nat[oa]\s+il|dob)\b", re.I)
+_ANY_DATE_RE = re.compile(r"\b(0?[1-9]|[12]\d|3[01])[/.-](0?[1-9]|1[0-2])[/.-]((?:19|20)\d{2})\b")
+
+
+def birth_dates_from_layout(text: str) -> set[str]:
+    """Date di nascita che le etichette sulla stessa riga non bastano a riconoscere.
+
+    1) La data codificata in un codice fiscale presente nel documento e' sempre una data di nascita.
+    2) Nelle intestazioni a tabella l'etichetta sta su una riga e il valore su quella sotto
+       ("cognome  data di nascita  codice fiscale" / "ROSSI 01/02/1950 RSS..."): se la riga
+       dell'etichetta non contiene date, la sola data della riga successiva e' la data di nascita.
+    """
+    source = str(text or "")
+    out: set[str] = set()
+    for code in _CF_RE.findall(source.upper()):
+        yy = "".join(_CF_OMO.get(c, c) for c in code[6:8])
+        dd = "".join(_CF_OMO.get(c, c) for c in code[9:11])
+        month = _CF_MONTHS.get(code[8])
+        if not (yy.isdigit() and dd.isdigit() and month):
+            continue
+        day = int(dd) - 40 if int(dd) > 40 else int(dd)
+        for century in ("19", "20"):
+            iso = iso_date(str(day), str(month), century + yy)
+            if iso:
+                out.add(iso)
+    lines = [ln for ln in source.splitlines() if ln.strip()]
+    for i, line in enumerate(lines[:-1]):
+        if not _BIRTH_LABEL_RE.search(line) or re.search(r"\b(?:19|20)\d{2}\b", line):
+            continue
+        if re.search(r"\b(?:data|il|del|ore|alle|redatt[oa]|referto|refertat[oa]|prelievo|accettazione|stampat[oa]|firmat[oa]|eseguit[oa])\b", lines[i + 1], re.I):
+            continue
+        found = _ANY_DATE_RE.findall(lines[i + 1])
+        if len(found) == 1:
+            iso = iso_date(*found[0])
+            if iso:
+                out.add(iso)
+    return out
+
+
 def visual_hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -4405,6 +4447,7 @@ def _test36_birth_dates(text: str) -> set[str]:
         iso = _test36_iso_from_match(match)
         if iso:
             out.add(iso)
+    out |= birth_dates_from_layout(text)
     return out
 
 
@@ -5545,6 +5588,7 @@ def _v604_fix21_birth_dates(raw: str) -> set[str]:
         iso = _v604_fix20_date_iso(m.group(1), m.group(2), m.group(3))
         if iso:
             out.add(iso)
+    out |= birth_dates_from_layout(raw)
     return out
 
 
@@ -5789,6 +5833,7 @@ def explicit_clinical_date(raw, current=''):
     for m in re.finditer(r'(?:data\s+(?:di\s+)?nascita|nascita|nato/?a?)\s*[:\-]?[^\d\n]{0,35}(0?[1-9]|[12]\d|3[01])[/.-](0?[1-9]|1[0-2])[/.-]((?:19|20)\d{2})',text,re.I):
         x=_valid_iso(m.group(1),m.group(2),m.group(3))
         if x: births.add(x)
+    births |= birth_dates_from_layout(text)
     patterns=[
         # La data dell'atto clinico ha priorita sulla data di firma/refertazione.
         r'\bdata\s+visita\s*[:\-]?\s*(0?[1-9]|[12]\d|3[01])[/.-](0?[1-9]|1[0-2])[/.-]((?:19|20)\d{2})',
