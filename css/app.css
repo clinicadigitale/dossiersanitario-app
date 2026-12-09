@@ -6751,3 +6751,13 @@ html,body{background:#eef4f9;color:#173956}
 /* Aiuto: titoli dei gruppi di argomenti */
 .help-continuous-text h3.help-group{margin:22px 0 8px;font-size:1rem;font-weight:800;color:var(--primary,#0f766e);border-bottom:1px solid var(--border,#e4e7ec);padding-bottom:4px}
 .help-continuous-text h3.help-group:first-child{margin-top:4px}
+
+/* Scatola nuova e scorta nell'elenco terapie */
+.therapy-row-reorder{display:flex;flex-direction:column;align-items:flex-start;gap:6px}
+.therapy-stock-until{font-size:12px;color:var(--success);font-weight:600}
+.therapy-stock-until.missing{color:var(--warning)}
+.therapy-new-pack-btn{white-space:nowrap}
+.new-pack-stepper{display:flex;align-items:stretch;gap:6px;max-width:220px}
+.new-pack-stepper .btn{min-width:44px;font-size:20px;font-weight:800;padding:4px 0}
+.new-pack-stepper input{text-align:center;font-size:18px;font-weight:700}
+.new-pack-form .new-pack-preview strong{color:var(--primary-dark)}
