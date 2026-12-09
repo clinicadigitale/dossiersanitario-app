@@ -2564,6 +2564,86 @@ def extract_exemptions_advanced(text: str, clinical_date: str, facility: str) ->
     return out
 
 
+_EXEMPT_HEADER_RE = re.compile(r"\b(?:tipo|codice)\b.*\bdescrizione\b", re.I)
+_EXEMPT_CODE_LINE_RE = re.compile(r"^\s*((?:E\d{2})|(?:[A-Z]{0,2}\d{3}(?:[ .]\d{3}(?:\.\d)?)?)|(?:R[A-Z]{1,2}\d{3,4}))\s+(\S.*)$")
+_EXEMPT_LABEL_ONLY_RE = re.compile(r"^\s*(?:dal|al|fino\s+al|validit[aà]|scadenza|data\s+(?:di\s+)?aggiornamento|data\s+(?:di\s+)?rilascio)\s*:?\s*$", re.I)
+_EXEMPT_STOP_RE = re.compile(r"^\s*(?:protocollo|fonte\s+dati|controllo|nota\b|n\.?\s*protocollo|firma|timbro|il\s+responsabile|===|pagina\b|nce\b)", re.I)
+_EXEMPT_DATE_ONLY_RE = re.compile(r"^\s*(0?[1-9]|[12]\d|3[01])[/.-](0?[1-9]|1[0-2])[/.-]((?:19|20)\d{2})\s*$")
+_EXEMPT_DATE_RE = re.compile(r"(0?[1-9]|[12]\d|3[01])[/.-](0?[1-9]|1[0-2])[/.-]((?:19|20)\d{2})")
+
+
+def extract_exemptions_from_table(text: str, facility: str) -> list[dict[str, Any]]:
+    """Certificati di esenzione impaginati a tabella (Tipo | Descrizione | validita').
+
+    Le colonne lette dal PDF si intrecciano: le righe della descrizione sono interrotte
+    da "dal", dalle date e da "data aggiornamento". Le righe che sono solo etichette o solo
+    date vanno alla validita', le altre alla descrizione, fino alla prima riga amministrativa.
+    """
+    lines = [ln.strip() for ln in str(text or "").splitlines()]
+    lines = [ln for ln in lines if ln]
+    out: list[dict[str, Any]] = []
+    for i, line in enumerate(lines):
+        if not _EXEMPT_HEADER_RE.search(line):
+            continue
+        j = i + 1
+        while j < len(lines):
+            m = _EXEMPT_CODE_LINE_RE.match(lines[j])
+            if not m or _EXEMPT_STOP_RE.match(lines[j]):
+                break
+            code = re.sub(r"\s+", " ", m.group(1)).strip().upper()
+            description = [m.group(2)]
+            valid_from = expiry = ""
+            pending = ""
+            k = j + 1
+            while k < len(lines) and not _EXEMPT_STOP_RE.match(lines[k]) and not _EXEMPT_CODE_LINE_RE.match(lines[k]):
+                cur = lines[k]
+                if _EXEMPT_LABEL_ONLY_RE.match(cur):
+                    pending = normalize_text(cur)
+                elif _EXEMPT_DATE_ONLY_RE.match(cur):
+                    d = _EXEMPT_DATE_ONLY_RE.match(cur)
+                    iso = iso_date(d.group(1), d.group(2), d.group(3))
+                    if pending.startswith("dal") and iso and not valid_from:
+                        valid_from = iso
+                    elif re.match(r"(?:al|fino|scadenza)", pending) and iso and not expiry:
+                        expiry = iso
+                    pending = ""
+                else:
+                    inline = re.match(r"^(dal|al|fino\s+al|scadenza)\s*:?\s*" + _EXEMPT_DATE_RE.pattern + r"\s*$", cur, re.I)
+                    if inline:
+                        iso = iso_date(inline.group(2), inline.group(3), inline.group(4))
+                        if inline.group(1).lower() == "dal" and iso and not valid_from:
+                            valid_from = iso
+                        elif iso and not expiry:
+                            expiry = iso
+                    else:
+                        description.append(cur)
+                k += 1
+            desc = re.sub(r"\s+", " ", " ".join(description)).strip(" .:-")
+            desc = re.sub(r"\s*\b(?:dal|al)\s*$", "", desc, flags=re.I).strip()
+            if desc and len(desc) >= 3:
+                out.append({"code": code, "description": desc[:300], "validFrom": valid_from, "expiry": expiry,
+                            "issuer": facility, "limitations": "", "notes": "", "confidence": 90})
+            j = k
+    return out
+
+
+_extract_exemptions_advanced_base = extract_exemptions_advanced
+def extract_exemptions_advanced(text: str, clinical_date: str, facility: str) -> list[dict[str, Any]]:
+    rows = _extract_exemptions_advanced_base(text, clinical_date, facility)
+    head = normalize_text(str(text or "")[:3000])
+    if not re.search(r"(?:certificato|attestato|attestazione|tessera)\s+(?:di\s+)?esenzion|esenzione\s+(?:dalla\s+partecipazione|(?:dal\s+)?ticket|per\s+(?:reddito|patologia|malattia|invalidita))", head):
+        return rows
+    seen = {re.sub(r"\W", "", str(r.get("code") or "")).upper() for r in rows}
+    for row in extract_exemptions_from_table(text, facility):
+        key = re.sub(r"\W", "", row["code"]).upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        if not row.get("validFrom"):
+            row["validFrom"] = clinical_date
+        rows.append(row)
+    return rows
+
 def _title_for_profile(profile: dict[str, Any], clinical_date: str, file_name: str) -> str:
     label = profile.get("label") or profile.get("category") or "Documento sanitario"
     if clinical_date:
